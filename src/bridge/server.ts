@@ -21,6 +21,10 @@ const KEY = process.env.MMHUB_SESSION_KEY ?? ''
 const ROLE: Role = process.env.MMHUB_ROLE === 'worker' ? 'worker' : 'router'
 const REPORTS: Reports = process.env.MMHUB_REPORTS === 'thread' ? 'thread' : 'router'
 const DIRECT = process.env.MMHUB_DIRECT === '1'
+/** A solo thread session: a router that does the work itself, so it runs commands and asks permission like a worker. */
+const SOLO = ROLE === 'router' && process.env.MMHUB_SOLO === '1'
+/** Its permission prompts go to its thread as 🔐 posts. */
+const ASKS = ROLE === 'worker' || SOLO
 const SOCK = paths().sock
 
 function log(msg: string): void {
@@ -34,10 +38,10 @@ const mcp = new Server(
       tools: {},
       experimental: {
         'claude/channel': {},
-        ...(ROLE === 'worker' ? { 'claude/channel/permission': {} } : {}),
+        ...(ASKS ? { 'claude/channel/permission': {} } : {}),
       },
     },
-    instructions: instructionsFor(ROLE, REPORTS, DIRECT),
+    instructions: instructionsFor(ROLE, REPORTS, DIRECT, SOLO),
   },
 )
 
@@ -134,7 +138,7 @@ function call(tool: string, args: Record<string, unknown>): Promise<Extract<HubM
 
 // ---------------------------------------------------------------- MCP side
 
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsFor(ROLE, REPORTS, DIRECT) }))
+mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsFor(ROLE, REPORTS, DIRECT, SOLO) }))
 
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   const r = await call(req.params.name, (req.params.arguments ?? {}) as Record<string, unknown>)
@@ -143,7 +147,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     : { content: [{ type: 'text', text: `${req.params.name} failed: ${r.error ?? 'unknown error'}` }], isError: true }
 })
 
-if (ROLE === 'worker') {
+if (ASKS) {
   mcp.setNotificationHandler(
     z.object({
       method: z.literal('notifications/claude/channel/permission_request'),

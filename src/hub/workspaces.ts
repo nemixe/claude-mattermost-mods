@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 import { expandHome } from '../shared/paths'
 import { denied, logUnreadable, readable, readJson, slug, Unreadable, writeJsonAtomic } from '../shared/util'
-import { hours, isTrigger, type HubConfig, type IdleMinutes, type Trigger } from './config'
+import { hours, isThreadMode, isTrigger, type HubConfig, type IdleMinutes, type ThreadMode, type Trigger } from './config'
 
 export type RepoRef = { name: string; path: string }
 
@@ -53,6 +53,11 @@ export type WorkspaceManifest = {
    * (in threads it follows, those Laya judges meant for it by TRIGGER.md). Unset: config.json `trigger`.
    */
   trigger?: Trigger
+  /**
+   * Who answers a thread: "router" (a router hands work to workers) or "solo" (one
+   * session per thread does it all, no router). New threads only. Unset: config.json `threadMode`.
+   */
+  threadMode?: ThreadMode
 }
 
 export type Workspace = WorkspaceManifest & {
@@ -183,9 +188,9 @@ Mattermost). Existing workspaces are not changed.
   \`.mcp.json\` (extra MCP servers) — or add any other files and folders.
 - \`{{name}}\` and \`{{description}}\` in text files are replaced with the new workspace's
   name and description.
-- Add a \`ROUTER.md\` to give new workspaces' routers their own persona (how they work
-  with people); without one they use config.json \`routerPersona\` or the built-in
-  project manager.
+- Add a \`ROUTER.md\` to give new workspaces the bot's personality (who it is, how it
+  sounds, like Hermes Agent's SOUL.md): it opens the prompt of their routers and solo
+  thread sessions. Without one they use config.json \`routerPersona\`, else none.
 - Add a \`TRIGGER.md\` to give new workspaces starter rules for when the bot answers
   without an @mention (used when their trigger is "laya").
 - \`workspace.json\` here holds default settings for new workspaces, e.g.
@@ -366,6 +371,15 @@ export function setWorkspaceTrigger(cfg: HubConfig, wsName: string, trigger: Tri
   return w
 }
 
+/** Set who answers a workspace's new threads (router or solo); undefined goes back to config.json's. */
+export function setWorkspaceThreadMode(cfg: HubConfig, wsName: string, mode: ThreadMode | undefined): Workspace {
+  const w = manifestOf(cfg, wsName)
+  if (mode) w.threadMode = mode
+  else delete w.threadMode
+  saveManifest(w)
+  return w
+}
+
 /** Set a workspace's provider chain; an empty list goes back to the hub-wide one. */
 export function setWorkspaceProviders(cfg: HubConfig, wsName: string, providers: string[]): Workspace {
   const w = manifestOf(cfg, wsName)
@@ -476,5 +490,6 @@ export function effective(cfg: HubConfig, w: Workspace) {
     idleMinutes: { ...cfg.idleMinutes, ...(w.idleMinutes ?? {}) } as IdleMinutes,
     cleanupHours: hours(w.cleanupHours) ?? cfg.cleanupHours,
     trigger: (isTrigger(w.trigger) ? w.trigger : cfg.trigger) as Trigger,
+    threadMode: (isThreadMode(w.threadMode) ? w.threadMode : cfg.threadMode) as ThreadMode,
   }
 }

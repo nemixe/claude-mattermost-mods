@@ -30,7 +30,7 @@ import { classifyLater, countSkipped, following, inDM, noteDM, setFollowing, tak
 import { canRestartNow, classifyFailure, dueForIdleClose, isLive, looksBusy, noticeForRetry, pickEvictee, planStart, RestartBudget, retryDelay, type ReapView } from './lifecycle'
 import type { Mattermost, MMPost, MMReaction } from './mattermost'
 import { answeredText, PermissionDesk, promptText, staleText } from './permissions'
-import { cleanupJob, directContext, directPrompt, routerContext, routerPersona, routerPrompt, workerContext, workerPrompt } from './prompts'
+import { cleanupJob, directContext, directPrompt, personalityOf, routerContext, routerPrompt, soloContext, soloPrompt, workerContext, workerPrompt } from './prompts'
 import {
   baseConfigDir, buildLaunch, chooseProvider, configDirOf, cooling, DEFAULT_PROVIDER, kindOf, knownConfigDirs, loadProviders, markFailed, markOk,
   providerChain, providerFault, readSecret, redact, resetTime, startupProblem, syncTranscript, unusableReason,
@@ -585,13 +585,20 @@ export class Hub {
 
   // ------------------------------------------------------------------ sessions
 
+  /**
+   * The session a new thread talks to. In a workspace whose threadMode is "solo" it does
+   * the work itself (store.ts SessionRow.solo); otherwise it is a router that hands work
+   * to workers. The thread keeps that mode.
+   */
   createRouter(o: { threadId: string; channelId: string; workspace: Workspace; label: string }): string {
     const key = `r-${shortId(8)}`
     const now = Date.now()
     const eff = effective(this.cfg, o.workspace)
+    const solo = eff.threadMode === 'solo'
     this.store.insertSession({
       key, role: 'router', workspace: o.workspace.name, sessionId: randomUUID(), status: 'stopped', pinned: false,
-      model: eff.routerModel, cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0,
+      model: solo ? eff.workerModel : eff.routerModel, cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0,
+      ...(solo ? { solo: true } : {}),
     })
     this.store.insertThread({ id: o.threadId, channelId: o.channelId, workspace: o.workspace.name, routerKey: key, label: o.label, cursor: 0, createdAt: now })
     this.status.changed()
@@ -711,16 +718,23 @@ export class Hub {
     const eff = effective(this.cfg, w)
     const worker = row.role === 'worker' ? this.store.worker(key) : undefined
     const title = worker?.title ?? key
+    // A solo thread session is a router launched like a worker: it does the work itself.
+    const solo = row.role === 'router' && !!row.solo
+    const readOnly = row.role === 'router' && !solo
+    const prompt = solo
+      ? soloPrompt(w.name, personalityOf(this.cfg, w)?.text, key)
+      : row.role === 'router' ? routerPrompt(w.name, personalityOf(this.cfg, w)?.text) : worker?.direct ? directPrompt(w.name, title, key) : workerPrompt(w.name, title, key)
     const files = writeSessionFiles({
       paths: this.p, key, role: row.role, workspace: w, bunBin: this.deps.bunBin, root: ROOT,
-      prompt: row.role === 'router' ? routerPrompt(w.name, routerPersona(this.cfg, w).text) : worker?.direct ? directPrompt(w.name, title, key) : workerPrompt(w.name, title, key),
-      permissionMode: row.role === 'router' ? 'dontAsk' : eff.workerPermissionMode,
+      prompt,
+      permissionMode: readOnly ? 'dontAsk' : eff.workerPermissionMode,
       disablePlugins: this.cfg.disablePlugins,
       reports: this.cfg.workerReports,
       ...(worker?.direct ? { direct: true } : {}),
+      ...(solo ? { solo: true } : {}),
       ...(launch.apiKeyHelper ? { apiKeyHelper: launch.apiKeyHelper } : {}),
     })
-    const model = (row.role === 'router' ? launch.routerModel : launch.workerModel) ?? row.model
+    const model = (readOnly ? launch.routerModel : launch.workerModel) ?? row.model
     const thread = this.store.threadByRouter(key)
     // Routers and direct sessions run in the workspace folder (knowledge/ and inbox/ inside it) and use the repos where they are.
     const addDirs = row.role === 'router' || worker?.direct
@@ -736,10 +750,11 @@ export class Hub {
       model,
       permissionMode: eff.workerPermissionMode,
       addDirs,
-      extraArgs: row.role === 'router' ? this.cfg.routerArgs : this.cfg.workerArgs,
+      extraArgs: readOnly ? this.cfg.routerArgs : this.cfg.workerArgs,
       files,
-      autocompact: row.role === 'router' ? this.cfg.routerAutocompact : undefined,
+      autocompact: readOnly ? this.cfg.routerAutocompact : undefined,
       ...(row.role === 'worker' ? { workerMod: join(ROOT, 'session-mod') } : {}),
+      ...(solo ? { solo: true } : {}),
     })
     const folders = addedDirs(argv, row.cwd)
     // A provider's env (secrets included) goes through a 0600 file the launch sources and deletes — never argv.
@@ -773,7 +788,7 @@ export class Hub {
       this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
       return false
     }
-    log('lifecycle', `${key}: ${plan.mode === 'resume' ? 'resuming' : 'starting'} (${row.role}, ${model}, ${w.name}, provider ${choice.name}${choice.fallback ? ' — fallback' : ''})`)
+    log('lifecycle', `${key}: ${plan.mode === 'resume' ? 'resuming' : 'starting'} (${solo ? 'solo router' : row.role}, ${model}, ${w.name}, provider ${choice.name}${choice.fallback ? ' — fallback' : ''})`)
     void this.watchStartup(key, plan.mode === 'resume', folders)
     return true
   }
@@ -921,6 +936,7 @@ export class Hub {
   private resumeNote(key: string): string {
     const note = this.liveOf(key).resumeNote
     if (note) return note
+    if (this.store.session(key)?.solo) return '(Re-delivered: your session was interrupted before you finished with this message, and has resumed. Check the thread with fetch_thread for anything you already posted, and what is already done (files, commits), then carry on without repeating it.)'
     return key.startsWith('r-')
       ? '(Re-delivered: your session was interrupted before you finished with this message, and has resumed. Check the thread with fetch_thread for anything you already posted or delegated, then carry on without repeating it.)'
       : '(Re-delivered: your session was interrupted while you worked on this, and has resumed. Check what is already done — files, commits, what you already reported — before continuing, and don\'t report it again.)'
@@ -1221,12 +1237,23 @@ export class Hub {
     if (!row) return undefined
     const w = this.ws(row.workspace)
     if (!w) return undefined
+    if (row.role === 'router' && row.solo) {
+      const t = this.store.threadByRouter(key)
+      return soloContext(w, {
+        threadId: t?.id ?? '?', permalink: t ? this.permalink(t.id) : '?', key,
+        trees: this.store.soloTrees(key),
+        personality: personalityOf(this.cfg, w)?.text,
+        trigger: t && inDM(this, t.id) ? 'mention' : effective(this.cfg, w).trigger,
+        unfollowAfter: this.cfg.unfollowAfter,
+        skills: workerSkills(w),
+      })
+    }
     if (row.role === 'router') {
       const t = this.store.threadByRouter(key)
-      // The persona rides in the context too: the system prompt is fixed when a session is created, the context is re-sent at every resume.
+      // The personality rides in the context too: the system prompt is fixed when a session is created, the context is re-sent at every resume.
       return routerContext(w, {
         threadId: t?.id ?? '?', permalink: t ? this.permalink(t.id) : '?', workers: this.store.routerWorkers(w.name),
-        persona: routerPersona(this.cfg, w).text, reports: this.cfg.workerReports,
+        personality: personalityOf(this.cfg, w)?.text, reports: this.cfg.workerReports,
         // In a DM every message reaches the router, so it hears nothing about Laya or unfollow.
         trigger: t && inDM(this, t.id) ? 'mention' : effective(this.cfg, w).trigger,
         unfollowAfter: this.cfg.unfollowAfter,
@@ -1846,6 +1873,7 @@ export class Hub {
       tmuxName,
       provider: w => this.providerSnapshot(w, defs),
       sessionProvider: key => this.providerOf(key),
+      threadMode: w => effective(this.cfg, w).threadMode,
     })
   }
 

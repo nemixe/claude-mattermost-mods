@@ -47,6 +47,12 @@ export type SessionRow = {
   closeReason?: CloseReason
   /** Number of turns completed (0 → no transcript yet, --resume would fail). */
   turns: number
+  /**
+   * A router of a workspace whose threadMode is "solo": the thread's only session, it
+   * answers and does the work itself (workerModel, full tools, its own worktrees), with
+   * no router in between. Fixed when the thread starts.
+   */
+  solo?: boolean
 }
 
 export type ThreadRow = {
@@ -111,7 +117,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   key TEXT PRIMARY KEY, role TEXT NOT NULL, workspace TEXT NOT NULL, session_id TEXT NOT NULL,
   status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL, cwd TEXT NOT NULL,
   created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, busy_since INTEGER,
-  closed_at INTEGER, close_reason TEXT, turns INTEGER NOT NULL DEFAULT 0
+  closed_at INTEGER, close_reason TEXT, turns INTEGER NOT NULL DEFAULT 0, solo INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, workspace TEXT NOT NULL, router_key TEXT NOT NULL UNIQUE,
@@ -246,6 +252,7 @@ function toSession(r: Raw): SessionRow {
     status: r.status as SessionStatus, pinned: !!r.pinned, model: String(r.model), cwd: String(r.cwd),
     createdAt: Number(r.created_at), lastActiveAt: Number(r.last_active_at), busySince: n(r.busy_since),
     closedAt: n(r.closed_at), closeReason: s(r.close_reason) as CloseReason | undefined, turns: Number(r.turns),
+    ...(r.solo ? { solo: true } : {}),
   }
 }
 function toLink(r: Raw): LinkRow {
@@ -315,7 +322,13 @@ function pendingOrder<T extends { id: number; state: TaskState }>(rows: T[]): T[
 export class Store {
   readonly db: Database
 
-  constructor(file: string) {
+  /** `readonly`: only to read a hub's database from outside it (mmhub usage); the schema is left as it is. */
+  constructor(file: string, o: { readonly?: boolean } = {}) {
+    if (o.readonly) {
+      this.db = new Database(file, { readonly: true })
+      this.db.exec('PRAGMA busy_timeout = 3000;')
+      return
+    }
     this.db = new Database(file, { create: true })
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;')
     this.db.exec(SCHEMA)
@@ -323,6 +336,7 @@ export class Store {
     const has = (table: string, col: string) => (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).some(c => c.name === col)
     if (!has('workers', 'direct')) this.db.exec('ALTER TABLE workers ADD COLUMN direct INTEGER NOT NULL DEFAULT 0')
     if (!has('tasks', 'effort')) this.db.exec('ALTER TABLE tasks ADD COLUMN effort TEXT')
+    if (!has('sessions', 'solo')) this.db.exec('ALTER TABLE sessions ADD COLUMN solo INTEGER NOT NULL DEFAULT 0')
   }
 
   // ---------------------------------------------------------------- sessions
@@ -342,11 +356,47 @@ export class Store {
   }
 
   insertSession(r: SessionRow): void {
-    this.db.query(`INSERT INTO sessions (key, role, workspace, session_id, status, pinned, model, cwd, created_at, last_active_at, turns)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(r.key, r.role, r.workspace, r.sessionId, r.status, r.pinned ? 1 : 0, r.model, r.cwd, r.createdAt, r.lastActiveAt, r.turns)
+    this.db.query(`INSERT INTO sessions (key, role, workspace, session_id, status, pinned, model, cwd, created_at, last_active_at, turns, solo)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(r.key, r.role, r.workspace, r.sessionId, r.status, r.pinned ? 1 : 0, r.model, r.cwd, r.createdAt, r.lastActiveAt, r.turns, r.solo ? 1 : 0)
   }
 
-  patchSession(key: string, p: Partial<Omit<SessionRow, 'key' | 'role'>>): void {
+  /** A solo thread session's own worktrees (prepare_repo), by repo name. */
+  soloTrees(key: string): Record<string, WorktreeInfo> {
+    try {
+      const v = JSON.parse(this.get(`trees:${key}`) ?? '{}') as unknown
+      return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, WorktreeInfo>) : {}
+    } catch {
+      return {}
+    }
+  }
+
+  setSoloTree(key: string, repo: string, tree: WorktreeInfo): void {
+    this.set(`trees:${key}`, JSON.stringify({ ...this.soloTrees(key), [repo]: tree }))
+  }
+
+  /**
+   * The Claude Code sessions a hub session ran as before its current one (a fresh
+   * start after a lost transcript, a new id at SessionStart): each id with the folder
+   * it ran in, which together find its transcript. Oldest first.
+   */
+  pastSessions(key: string): { id: string; cwd: string }[] {
+    try {
+      const v = JSON.parse(this.get(`ids:${key}`) ?? '[]') as unknown
+      return Array.isArray(v) ? v.filter((x): x is { id: string; cwd: string } => typeof x?.id === 'string' && typeof x?.cwd === 'string') : []
+    } catch {
+      return []
+    }
+  }
+
+  patchSession(key: string, p: Partial<Omit<SessionRow, 'key' | 'role' | 'solo'>>): void {
+    if (p.sessionId !== undefined || p.cwd !== undefined) {
+      // Keep the one it is leaving, so its usage can still be found (usage.ts).
+      const cur = this.session(key)
+      if (cur && cur.sessionId && ((p.sessionId ?? cur.sessionId) !== cur.sessionId || (p.cwd ?? cur.cwd) !== cur.cwd)) {
+        const past = this.pastSessions(key)
+        if (!past.some(x => x.id === cur.sessionId && x.cwd === cur.cwd)) this.set(`ids:${key}`, JSON.stringify([...past, { id: cur.sessionId, cwd: cur.cwd }]))
+      }
+    }
     const map: Record<string, string> = {
       workspace: 'workspace', sessionId: 'session_id', status: 'status', pinned: 'pinned', model: 'model', cwd: 'cwd',
       lastActiveAt: 'last_active_at', busySince: 'busy_since', closedAt: 'closed_at', closeReason: 'close_reason', turns: 'turns',
@@ -464,6 +514,7 @@ export class Store {
     this.db.query('DELETE FROM workers WHERE key = ?').run(key)
     this.db.query('DELETE FROM sessions WHERE key = ?').run(key)
     this.db.query('DELETE FROM kv WHERE k = ?').run(`cleaned:${key}`)
+    this.db.query('DELETE FROM kv WHERE k = ?').run(`ids:${key}`)
     this.db.query("UPDATE tasks SET state = 'failed' WHERE worker_key = ? AND state IN ('queued','delivered','interrupted')").run(key)
   }
 

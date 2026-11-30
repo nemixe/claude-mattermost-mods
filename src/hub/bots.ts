@@ -81,6 +81,6 @@ export async function checkBotMentions(hub: Hub, key: string, text: string): Pro
   if (!unasked.length) return
   const who = unasked.map(b => `@${b}`).join(', ')
   log('threads', `${key}: refused a post that @mentions ${who}, a bot nobody asked for`)
-  const yours = key.startsWith('r-') ? 'yourself or with your workers' : 'yourself'
+  const yours = key.startsWith('r-') && !hub.store.session(key)?.solo ? 'yourself or with your workers' : 'yourself'
   throw new ToolError(`${who} ${unasked.length > 1 ? 'are bots' : 'is a bot'}, not a person: don't hand it work or ask it things. Do the work ${yours}. Involve another bot or agent only when a person asks you to (nobody here named ${who}).`)
 }

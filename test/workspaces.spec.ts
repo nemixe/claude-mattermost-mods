@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { DEFAULT_CONFIG, isTrigger, loadConfig, type HubConfig } from '../src/hub/config'
-import { DEFAULT_ROUTER_PERSONA, routerContext, routerPersona, routerPrompt, workerContext, workerPrompt } from '../src/hub/prompts'
+import { personalityOf, PERSONALITY_MAX, ROUTER_WAYS, routerContext, routerPrompt, SOLO_WAYS, soloContext, soloPrompt, workerContext, workerPrompt } from '../src/hub/prompts'
 import { buildSnapshot } from '../src/hub/status'
 import type { SessionRow } from '../src/hub/store'
 import { Unreadable } from '../src/shared/util'
@@ -154,32 +154,60 @@ describe('trigger setting', () => {
   })
 })
 
-describe('router persona', () => {
-  test('ROUTER.md, then config.json routerPersona, then the built-in project manager', () => {
+describe('personality (ROUTER.md, like Hermes Agent\'s SOUL.md)', () => {
+  test('ROUTER.md, then config.json routerPersona, else none', () => {
     const { cfg } = setup()
     const w = createWorkspace(cfg, 'demo')
-    expect(routerPersona(cfg, w)).toEqual({ text: DEFAULT_ROUTER_PERSONA, source: 'built-in (project manager)' })
-    expect(routerPrompt('demo', routerPersona(cfg, w).text)).toContain('Act as the project manager')
-    expect(routerPersona({ ...cfg, routerPersona: '  Be a careful QA lead.  ' }, w)).toEqual({ text: 'Be a careful QA lead.', source: 'config.json routerPersona' })
+    expect(personalityOf(cfg, w)).toBeUndefined()
+    expect(personalityOf({ ...cfg, routerPersona: '  Be a careful QA lead.  ' }, w)).toEqual({ text: 'Be a careful QA lead.', source: 'config.json routerPersona', cut: false })
     writeFileSync(join(w.dir, 'ROUTER.md'), 'Be a friendly support agent.\n')
-    expect(routerPersona({ ...cfg, routerPersona: 'Be a careful QA lead.' }, w).text).toBe('Be a friendly support agent.')
+    expect(personalityOf({ ...cfg, routerPersona: 'Be a careful QA lead.' }, w)).toEqual({ text: 'Be a friendly support agent.', source: join(w.dir, 'ROUTER.md'), cut: false })
     writeFileSync(join(w.dir, 'ROUTER.md'), '   \n')
-    expect(routerPersona(cfg, w).source).toBe('built-in (project manager)') // an empty file doesn't count
-    // Resumed sessions keep their first system prompt, so the context carries the current persona too.
-    const ctx = routerContext(w, { threadId: 'T', permalink: 'http://pl/T', workers: [], persona: 'Be terse.', reports: 'router' })
-    expect(ctx).toContain('it replaces the one in your system prompt):\nBe terse.')
+    expect(personalityOf(cfg, w)).toBeUndefined() // an empty file doesn't count
+    writeFileSync(join(w.dir, 'ROUTER.md'), 'x'.repeat(PERSONALITY_MAX + 5))
+    expect(personalityOf(cfg, w)).toMatchObject({ text: 'x'.repeat(PERSONALITY_MAX), cut: true })
   })
+
+  test('it opens the system prompt word for word, over the role\'s own way of working, which stays', () => {
+    const P = 'You are Mira: warm, direct, a little dry.'
+    for (const [prompt, ways, other] of [[routerPrompt('demo', P), ROUTER_WAYS, SOLO_WAYS], [soloPrompt('demo', P, 'r-1'), SOLO_WAYS, ROUTER_WAYS]] as const) {
+      expect(prompt.startsWith(`${P}\n\n# Role: `)).toBe(true)
+      expect(prompt).toContain(ways) // a personality doesn't take the role's job away
+      expect(prompt).not.toContain(other)
+      expect(prompt).toContain('The personality at the top of this prompt is who you are')
+    }
+    // Without one, the role's defaults alone.
+    const plain = routerPrompt('demo')
+    expect(plain.startsWith('# Role: thread router')).toBe(true)
+    expect(plain).toContain('Act as the project manager')
+    expect(plain).not.toContain('The personality at the top')
+  })
+
+  test('the context re-sends the current one (a resumed session keeps its first system prompt), or says there is none', () => {
+    const { cfg } = setup()
+    const w = createWorkspace(cfg, 'demo')
+    const ctx = routerContext(w, { threadId: 'T', permalink: 'http://pl/T', workers: [], personality: 'Be terse.', reports: 'router' })
+    expect(ctx).toContain(`How you work with people (the current defaults; they replace the version in your system prompt):\n${ROUTER_WAYS}`)
+    expect(ctx).toMatch(/Your personality: who you are and how you sound, in everything you post \(the current one; it replaces any at the top of your system prompt.*\):\nBe terse\./)
+    const solo = soloContext(w, { threadId: 'T', permalink: 'http://pl/T', key: 'r-1', trees: {} })
+    expect(solo).toContain(SOLO_WAYS)
+    expect(solo).toContain('Your personality: none is set (no ROUTER.md)')
+    // Workers don't get it, like a delegated subagent in Hermes.
+    writeFileSync(join(w.dir, 'ROUTER.md'), 'You are Mira.\n')
+    expect(workerPrompt('demo', 'Fixer', 'w-1')).not.toContain('Mira')
+  })
+
   test("a workspace's CLAUDE.md comes before the hub's rules on how routers talk; the built-in persona doesn't assume or recap", () => {
     const { cfg } = setup()
     const w = createWorkspace(cfg, 'demo')
-    const ctx = routerContext(w, { threadId: 'T', permalink: 'http://pl/T', workers: [], persona: 'p', reports: 'router' })
-    const prompt = routerPrompt('demo', DEFAULT_ROUTER_PERSONA)
+    const ctx = routerContext(w, { threadId: 'T', permalink: 'http://pl/T', workers: [], personality: 'p', reports: 'router' })
+    const prompt = routerPrompt('demo')
     for (const text of [ctx, prompt]) {
       expect(text).toContain("Where the workspace's CLAUDE.md says otherwise about how you talk or what goes in a post (tone, length, format, how much detail, when and how to ask), follow CLAUDE.md")
       expect(text).not.toMatch(/replaces? any(thing)? earlier/)
     }
-    expect(DEFAULT_ROUTER_PERSONA).toContain('one question per message')
-    expect(DEFAULT_ROUTER_PERSONA).not.toMatch(/assumption|one or two|Close the loop/)
+    expect(ROUTER_WAYS).toContain('one question per message')
+    expect(ROUTER_WAYS).not.toMatch(/assumption|one or two|Close the loop/)
     // A worker's report answers the person's request; length is a ceiling.
     expect(ctx).toContain('to a question, the answer itself, not a summary of what the worker did')
     expect(ctx).not.toContain('the outcome in a few lines')
@@ -190,7 +218,7 @@ describe('router persona', () => {
   test('what routers post and how workers report ride in the context, per reporting mode', () => {
     const { cfg } = setup()
     const w = createWorkspace(cfg, 'demo')
-    const base = { threadId: 'T', permalink: 'http://pl/T', workers: [], persona: 'p' }
+    const base = { threadId: 'T', permalink: 'http://pl/T', workers: [], personality: 'p' }
     const viaRouter = routerContext(w, { ...base, reports: 'router' })
     expect(viaRouter).toContain('What you post in the thread (the current rules; they replace the version in your system prompt.')
     expect(viaRouter).toContain("Don't narrate the process")
@@ -212,7 +240,7 @@ describe('router persona', () => {
     const { cfg } = setup()
     writeFileSync(join(ensureTemplate(cfg), 'ROUTER.md'), 'Persona for {{name}}.\n')
     const w = createWorkspace(cfg, 'acme')
-    expect(routerPersona(cfg, w).text).toBe('Persona for acme.')
+    expect(personalityOf(cfg, w)?.text).toBe('Persona for acme.')
   })
 })
 

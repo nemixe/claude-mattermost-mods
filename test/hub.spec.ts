@@ -7,7 +7,7 @@
 // opens, so a start takes ~1.5 s (the shepherd's polling).
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import type { HubMsg } from '../src/shared/ipc'
@@ -25,7 +25,7 @@ import { RETRY_DELAYS } from '../src/hub/lifecycle'
 import type { Mattermost, MMPost } from '../src/hub/mattermost'
 import { tmuxName, transcriptPath } from '../src/hub/spawn'
 import type { Tmux } from '../src/hub/tmux'
-import { bindChannel, createWorkspace, loadBindings, loadWorkspace, setWorkspaceProviders, setWorkspaceTrigger, type Workspace } from '../src/hub/workspaces'
+import { bindChannel, createWorkspace, effective, loadBindings, loadWorkspace, setWorkspaceProviders, setWorkspaceThreadMode, setWorkspaceTrigger, type Workspace } from '../src/hub/workspaces'
 import { saveProviders, secretFile, writeSecret } from '../src/hub/providers'
 import { Store } from '../src/hub/store'
 import { Database } from 'bun:sqlite'
@@ -2269,5 +2269,191 @@ describe('direct sessions (mmhub session new)', () => {
     store.insertWorker({ key: 'w-new', workspace: 'demo', title: 'Direct session 1', summary: '', threads: [], repos: {}, direct: true })
     expect(store.worker('w-new')!.direct).toBe(true)
     store.close()
+  })
+})
+
+describe('solo threads (threadMode "solo": no router)', () => {
+  const argvOf = (tmux: FakeTmux, i: number) => tmux.launches[i]!.argv
+  const flag = (argv: string[], f: string) => (argv.includes(f) ? argv[argv.indexOf(f) + 1] : undefined)
+  const mcpEnv = (hub: Hub, key: string) => JSON.parse(readFileSync(join(hub.p.sessions, key, 'mcp.json'), 'utf8')).mcpServers.mmhub.env
+
+  test("a new thread's one session works itself: the worker model and tools, its own prompt and context, 🔐 prompts in the thread", async () => {
+    const { hub, tmux, posts } = setup()
+    setWorkspaceThreadMode(hub.cfg, 'demo', 'solo')
+    const w = loadWorkspace(hub.cfg, 'demo')!
+    const rkey = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'fix login' })
+    expect(hub.store.session(rkey)).toMatchObject({ role: 'router', solo: true, model: 'opus', cwd: w.dir })
+
+    await hub.enqueue(() => hub.deliver(rkey, 'fix the login bug', { chat_id: 'C1', thread_id: 'T2', message_id: 'M1' }))
+    const b = await connect(hub, tmux, rkey, 1)
+    await until('the message', () => b.got.length === 1)
+    const argv = argvOf(tmux, 0)
+    expect(flag(argv, '--model')).toBe('opus')
+    expect(argv).not.toContain('--tools') // not the router's read-only set
+    expect(flag(argv, '--permission-mode')).toBe('acceptEdits')
+    expect(argv).not.toContain('--effort') // routerArgs (--effort low) are for routers
+    expect(argv).not.toContain('--plugin-dir')
+    expect(mcpEnv(hub, rkey)).toMatchObject({ MMHUB_ROLE: 'router', MMHUB_SOLO: '1' })
+
+    const prompt = readFileSync(flag(argv, '--append-system-prompt-file')!, 'utf8')
+    expect(prompt).toContain('# Role: thread session')
+    expect(prompt).toContain(`branch \`mm/${rkey}\``)
+    expect(prompt).not.toContain('delegate')
+    const ctx = hub.hookContext(rkey)!
+    expect(ctx).toContain('This workspace runs without routers (threadMode "solo")')
+    expect(ctx).toContain('Your thread: T2')
+    expect(ctx).toContain('Work for the people in this thread as the engineer') // the built-in persona for working alone
+    expect(ctx).not.toContain('list_workers')
+    expect(ctx).not.toContain('project manager')
+
+    // No workers to hand it to.
+    await expect(handleCall(hub, rkey, 'delegate', { new_worker: { title: 'Fixer', summary: 'x' }, task: 'x' })).rejects.toThrow('do the work yourself')
+    await expect(handleCall(hub, rkey, 'list_workers', {})).rejects.toThrow('do the work yourself')
+    expect(hub.store.routerWorkers('demo')).toEqual([])
+
+    // It runs commands, so it asks like a worker: the 🔐 post goes in its thread.
+    await hub.enqueue(() => hub.onPermissionRequest(rkey, { t: 'permission_request', request_id: 'abcde', tool_name: 'Bash', description: 'Run the tests', input_preview: '{"command":"npm test"}' }))
+    expect(hub.desk.count(rkey)).toBe(1)
+    expect(posts.find(x => x.root_id === 'T2' && x.message.includes('abcde'))).toBeDefined()
+    const answers: HubMsg[] = []
+    const send = b.conn.send
+    b.conn.send = m => { answers.push(m); send(m) }
+    expect(await hub.answerPermission('abcde', 'allow', 'U1')).toBe(true)
+    expect(answers).toEqual([{ t: 'permission', request_id: 'abcde', behavior: 'allow' }])
+
+    // It posts in its thread without a worker's header.
+    await handleCall(hub, rkey, 'reply', { text: 'Fixed: the session cookie was missing SameSite.' })
+    expect(posts.at(-1)!.message).toBe('Fixed: the session cookie was missing SameSite.')
+  }, T)
+
+  test('prepare_repo gives it its own worktree, which its context lists at the next start', async () => {
+    const { hub } = setup()
+    const repo = mkdtempSync(join(tmpdir(), 'mmhub-repo-'))
+    const git = (...a: string[]) => Bun.spawnSync(['git', '-C', repo, ...a], { stdout: 'ignore', stderr: 'ignore' }).exitCode
+    expect(git('init', '-q')).toBe(0)
+    expect(git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init')).toBe(0)
+    const file = join(hub.cfg.workspacesDir, 'demo', 'workspace.json')
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), threadMode: 'solo', repos: [{ name: 'app', path: repo }] }))
+    const w = loadWorkspace(hub.cfg, 'demo')!
+    const rkey = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'fix login' })
+
+    const res = await handleCall(hub, rkey, 'prepare_repo', { repo: 'app' })
+    const path = join(w.dir, '.worktrees', rkey, 'app')
+    expect(res).toContain(path)
+    expect(res).toContain(`branch mm/${rkey}`)
+    expect(existsSync(join(path, '.git'))).toBe(true)
+    expect(hub.store.soloTrees(rkey)).toEqual({ app: { path, branch: `mm/${rkey}` } })
+    expect(hub.hookContext(rkey)).toContain(`- app: ${path} (branch mm/${rkey})`)
+    expect(hub.store.worker(rkey)).toBeUndefined() // not a worker: nobody lists it or hands it tasks
+
+    // A router can't (it hands changes to workers).
+    hub.store.insertSession({ key: 'r-plain', role: 'router', workspace: 'demo', sessionId: 'S', status: 'stopped', pinned: false, model: 'sonnet', cwd: w.dir, createdAt: 0, lastActiveAt: 0, turns: 0 })
+    hub.store.insertThread({ id: 'T9', channelId: 'C1', workspace: 'demo', routerKey: 'r-plain', label: 'x', cursor: 0, createdAt: 0 })
+    await expect(handleCall(hub, 'r-plain', 'prepare_repo', { repo: 'app' })).rejects.toThrow('workers only')
+  }, T)
+
+  test('router workspaces are as before; a thread keeps the mode it started with; config.json sets the default', async () => {
+    const { hub, tmux, w, p } = setup()
+    expect(effective(hub.cfg, w).threadMode).toBe('router')
+    const before = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'old thread' })
+    expect(hub.store.session(before)).toMatchObject({ model: 'sonnet' })
+    expect(hub.store.session(before)!.solo).toBeUndefined()
+
+    // Switched to solo: new threads are solo, the one already there stays a router.
+    setWorkspaceThreadMode(hub.cfg, 'demo', 'solo')
+    const after = hub.createRouter({ threadId: 'T3', channelId: 'C1', workspace: loadWorkspace(hub.cfg, 'demo')!, label: 'new thread' })
+    expect(hub.store.session(after)!.solo).toBe(true)
+    await hub.enqueue(() => hub.deliver(before, 'hi', { chat_id: 'C1', thread_id: 'T2' }))
+    await connect(hub, tmux, before, 1)
+    expect(flag(argvOf(tmux, 0), '--tools')).toBe('Read,Grep,Glob')
+    expect(flag(argvOf(tmux, 0), '--model')).toBe('sonnet')
+    expect(mcpEnv(hub, before).MMHUB_SOLO).toBeUndefined()
+    expect(hub.hookContext(before)).toContain('Workers (call list_workers for live status)')
+    expect(hub.snapshot().workspaces[0]).toMatchObject({ name: 'demo', threadMode: 'solo' })
+    expect(hub.snapshot().workspaces[0]!.sessions.find(s => s.key === after)).toMatchObject({ solo: true })
+
+    // inherit: back to config.json's, which can make every workspace solo.
+    setWorkspaceThreadMode(hub.cfg, 'demo', undefined)
+    expect(loadWorkspace(hub.cfg, 'demo')!.threadMode).toBeUndefined()
+    writeFileSync(p.config, JSON.stringify({ workspacesDir: hub.cfg.workspacesDir, threadMode: 'solo' }))
+    hub.reloadConfig()
+    expect(effective(hub.cfg, loadWorkspace(hub.cfg, 'demo')!).threadMode).toBe('solo')
+    writeFileSync(p.config, JSON.stringify({ workspacesDir: hub.cfg.workspacesDir, threadMode: 'nonsense' }))
+    expect(loadConfig(p.config).threadMode).toBe('router')
+  }, T)
+
+  test('scheduled runs and requests from other workspaces get a solo session too', async () => {
+    const { hub, p } = setup()
+    setWorkspaceThreadMode(hub.cfg, 'demo', 'solo')
+    bindChannel(p.bindings, 'C1', 'demo')
+    const job = await hub.enqueue(() => addJob(hub, { workspace: 'demo', schedule: 'every day 09:00', text: 'check the alerts', createdBy: 'mmhub cli', origin: 'cli', channelId: 'C1' }))
+    await hub.enqueue(() => runDueJobs(hub, job.nextAt! + 1000))
+    const run = hub.store.sessions({ role: 'router' }).find(s => hub.store.threadByRouter(s.key)?.label.includes('⏰'))
+    expect(run).toMatchObject({ solo: true, model: 'opus' })
+  }, T)
+
+  test('a state database from before solo threads gets the column', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'mmhub-store-')), 'hub.db')
+    const old = new Database(file)
+    old.exec(`CREATE TABLE sessions (key TEXT PRIMARY KEY, role TEXT NOT NULL, workspace TEXT NOT NULL, session_id TEXT NOT NULL,
+      status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL, cwd TEXT NOT NULL,
+      created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, busy_since INTEGER, closed_at INTEGER, close_reason TEXT, turns INTEGER NOT NULL DEFAULT 0)`)
+    old.exec(`INSERT INTO sessions (key, role, workspace, session_id, status, model, cwd, created_at, last_active_at) VALUES ('r-old', 'router', 'demo', 'S', 'stopped', 'sonnet', '/ws', 0, 0)`)
+    old.close()
+    const store = new Store(file)
+    expect(store.session('r-old')!.solo).toBeUndefined()
+    store.insertSession({ key: 'r-new', role: 'router', workspace: 'demo', sessionId: 'S2', status: 'stopped', pinned: false, model: 'opus', cwd: '/ws', createdAt: 0, lastActiveAt: 0, turns: 0, solo: true })
+    expect(store.session('r-new')!.solo).toBe(true)
+    store.close()
+  })
+})
+
+describe('usage report: every session id a session ran as', () => {
+  test('a new id at SessionStart keeps the old one, so its transcript still counts', async () => {
+    const { hub } = setup()
+    const w = loadWorkspace(hub.cfg, 'demo')!
+    const rkey = hub.createRouter({ threadId: 'T9', channelId: 'C1', workspace: w, label: 'x' })
+    const first = hub.store.session(rkey)!.sessionId
+    await hub.enqueue(() => hub.applyHook({ t: 'hook', key: rkey, event: 'SessionStart', session_id: first }))
+    expect(hub.store.pastSessions(rkey)).toEqual([])
+    await hub.enqueue(() => hub.applyHook({ t: 'hook', key: rkey, event: 'SessionStart', session_id: 'NEW' }))
+    expect(hub.store.session(rkey)!.sessionId).toBe('NEW')
+    expect(hub.store.pastSessions(rkey)).toEqual([{ id: first, cwd: w.dir }])
+  })
+})
+
+describe('personality: ROUTER.md opens the prompt of every session that talks to people', () => {
+  test('a router and a solo thread session start with it word for word; an edit reaches the next start', async () => {
+    const { hub, tmux } = setup()
+    const w = loadWorkspace(hub.cfg, 'demo')!
+    writeFileSync(join(w.dir, 'ROUTER.md'), 'You are Mira: warm, direct, a little dry.\n')
+    const promptOf = (i: number) => {
+      const argv = tmux.launches[i]!.argv
+      return readFileSync(argv[argv.indexOf('--append-system-prompt-file') + 1]!, 'utf8')
+    }
+
+    const rkey = hub.createRouter({ threadId: 'T7', channelId: 'C1', workspace: w, label: 'a' })
+    await hub.enqueue(() => hub.deliver(rkey, 'hi', { chat_id: 'C1', thread_id: 'T7', message_id: 'M1' }))
+    await connect(hub, tmux, rkey, 1)
+    expect(promptOf(0)).toStartWith('You are Mira: warm, direct, a little dry.\n\n# Role: thread router')
+    expect(promptOf(0)).toContain('Act as the project manager') // the router still works as a router
+
+    setWorkspaceThreadMode(hub.cfg, 'demo', 'solo')
+    const skey = hub.createRouter({ threadId: 'T8', channelId: 'C1', workspace: loadWorkspace(hub.cfg, 'demo')!, label: 'b' })
+    await hub.enqueue(() => hub.deliver(skey, 'hi', { chat_id: 'C1', thread_id: 'T8', message_id: 'M2' }))
+    await connect(hub, tmux, skey, 2)
+    expect(promptOf(1)).toStartWith('You are Mira: warm, direct, a little dry.\n\n# Role: thread session')
+    expect(promptOf(1)).toContain('Do the work yourself')
+    expect(promptOf(1)).not.toContain('Act as the project manager')
+
+    // The system prompt is fixed at creation; the context carries the current one.
+    writeFileSync(join(w.dir, 'ROUTER.md'), 'You are Theo: calm and precise.\n')
+    for (const key of [rkey, skey]) {
+      const ctx = hub.hookContext(key)!
+      expect(ctx).toContain('it wins over the defaults above):\nYou are Theo: calm and precise.')
+      expect(ctx).not.toContain('Mira')
+    }
+    rmSync(join(w.dir, 'ROUTER.md'))
+    expect(hub.hookContext(skey)).toContain('Your personality: none is set (no ROUTER.md)')
   })
 })

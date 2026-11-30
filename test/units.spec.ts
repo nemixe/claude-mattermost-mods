@@ -69,6 +69,15 @@ describe('launch argv', () => {
     expect(a).not.toContain('dontAsk')
     expect(a.slice(-2)).toEqual(['--dangerously-load-development-channels', 'server:mmhub'])
   })
+  test('a solo thread session: a router launched like a worker (all tools, its permission mode, no mod)', () => {
+    const a = claudeArgs({ ...base, role: 'router', solo: true, model: 'opus', extraArgs: [] })
+    expect(a).not.toContain('--tools')
+    expect(a).not.toContain('dontAsk')
+    expect(a.slice(a.indexOf('--permission-mode'), a.indexOf('--permission-mode') + 2)).toEqual(['--permission-mode', 'acceptEdits'])
+    expect(a).toContain('mcp__mmhub')
+    expect(a).not.toContain('--plugin-dir')
+    expect(a).not.toContain('--autocompact')
+  })
   test('the folders an argv adds: the hub\'s own, and any in routerArgs/workerArgs', () => {
     const a = claudeArgs({ ...base, role: 'worker', addDirs: ['/ws/knowledge', '/ws/in box'], extraArgs: ['--add-dir', '/a', 'b', '--add-dir=/c', '--effort', 'low'] })
     expect(addedDirs(a, '/cwd')).toEqual(['/ws/knowledge', '/ws/in box', '/a', '/cwd/b', '/c'])
@@ -263,6 +272,23 @@ describe('bridge tools per reporting mode', () => {
       expect(instructionsFor('worker', reports, true)).toContain('answer here')
       expect(instructionsFor('worker', reports, true)).not.toContain('not this terminal')
     }
+  })
+  test('a solo thread session: the router\'s tools without workers, and the worker\'s worktree and trigger rules', () => {
+    for (const reports of ['router', 'thread'] as const) {
+      const s = names(toolsFor('router', reports, false, true))
+      expect(s).not.toContain('delegate')
+      expect(s).not.toContain('list_workers')
+      expect(s).not.toContain('update_summary')
+      for (const t of ['reply', 'react', 'edit_message', 'fetch_thread', 'add_repo', 'send_dm', 'new_thread', 'answer_request', 'unfollow', 'schedule', 'prepare_repo', 'trigger_rules']) expect(s).toContain(t)
+      // It posts in its thread like a router: no thread_id to pass.
+      expect(toolsFor('router', reports, false, true).find(t => t.name === 'reply')!.inputSchema.required).toEqual(['text'])
+      expect(toolsFor('router', reports, false, true).find(t => t.name === 'add_repo')!.description).toContain('Then get your own checkout of it with prepare_repo.')
+      expect(instructionsFor('router', reports, false, true)).not.toContain('worker_report')
+      expect(instructionsFor('router', reports, false, true)).toContain('You do the work yourself')
+    }
+    // Routers stay as they were.
+    expect(names(toolsFor('router', 'router'))).toContain('delegate')
+    expect(names(toolsFor('router', 'router'))).not.toContain('prepare_repo')
   })
   test('workers posting in the thread themselves', () => {
     const w = toolsFor('worker', 'thread')

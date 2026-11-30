@@ -39,7 +39,7 @@ function sessionLine(hub: Hub, key: string): string {
     !live && s.closeReason ? `(${s.closeReason}${s.closedAt ? `, ${fmtAge(Date.now() - s.closedAt)} ago` : ''})` : '',
     hub.queued(key) ? `${hub.queued(key)} queued` : '',
   ].filter(Boolean).join(' ')
-  return `${s.role === 'router' ? '🧭' : '🛠'} \`${key}\` **${hub.label(key)}** — ${s.status}${live ? `, active ${fmtAge(Date.now() - s.lastActiveAt)} ago` : ''} ${extra} · ${s.model}${s.role === 'worker' ? ` (effort ${hub.effortOf(key) ?? 'default'})` : ''}`.trim()
+  return `${s.solo ? '⚡' : s.role === 'router' ? '🧭' : '🛠'} \`${key}\` **${hub.label(key)}** — ${s.status}${live ? `, active ${fmtAge(Date.now() - s.lastActiveAt)} ago` : ''} ${extra} · ${s.model}${s.role === 'worker' ? ` (effort ${hub.effortOf(key) ?? 'default'})` : ''}`.trim()
 }
 
 export async function runCommand(hub: Hub, a: Extract<InboundAction, { kind: 'command' }>, post: MMPost): Promise<void> {
@@ -67,6 +67,7 @@ export async function runCommand(hub: Hub, a: Extract<InboundAction, { kind: 'co
           `Channels: ${channels.join(', ') || 'none'}`,
           `Repos: ${w.repos.map(r => `\`${r.name}\``).join(', ') || 'none (add with `mmhub repo add`, or ask me in a thread)'}`,
           `Provider: ${hub.providerLine(w)}`,
+          `Threads: ${effective(hub.cfg, w).threadMode === 'solo' ? 'solo — one session per thread does the work itself, no router' : 'router — a router answers and hands work to workers'}${w.threadMode ? '' : ' (config.json)'}`,
           `Sessions: ${live.length} live / ${sessions.length} total`,
           ...live.map(s => `- ${sessionLine(hub, s.key)}`),
         ].join('\n'))

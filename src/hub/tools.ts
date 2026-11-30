@@ -351,6 +351,9 @@ export async function handleCall(hub: Hub, key: string, tool: string, a: Args): 
 
 async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<string> {
   const role = key.startsWith('r-') ? 'router' : 'worker'
+  // A solo thread session: a router with no workers, which does the work itself.
+  const solo = role === 'router' && !!hub.store.session(key)?.solo
+  const noWorkers = () => new ToolError('this workspace runs without routers and workers (threadMode "solo"): do the work yourself')
   switch (tool) {
     case 'reply': {
       const t = threadFor(hub, key, a)
@@ -425,9 +428,11 @@ async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<s
       return listSchedulesTool(hub, key)
     case 'list_workers':
       if (role !== 'router') throw new ToolError('routers only')
+      if (solo) throw noWorkers()
       return listWorkers(hub, key)
     case 'delegate': {
       if (role !== 'router') throw new ToolError('routers only')
+      if (solo) throw noWorkers()
       const thread = threadFor(hub, key, a)
       const nw = a.new_worker as { title?: unknown; summary?: unknown } | undefined
       const res = await hub.enqueue(() => delegate(hub, {
@@ -441,15 +446,18 @@ async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<s
       return JSON.stringify(res)
     }
     case 'prepare_repo': {
-      if (role !== 'worker') throw new ToolError('workers only')
+      if (role !== 'worker' && !solo) throw new ToolError('workers only')
       const repo = str(a, 'repo')!
       const row = hub.store.session(key)!
       const w = hub.ws(row.workspace)
       if (!w) throw new ToolError('workspace not found')
       const wt = await hub.withLock(`repo:${w.name}:${repo}`, () => prepareWorktree(hub.cfg, w, key, repo))
       await hub.enqueue(() => {
-        const cur = hub.store.worker(key)!
-        hub.store.patchWorker(key, { repos: { ...cur.repos, [repo]: wt } })
+        if (solo) hub.store.setSoloTree(key, repo, wt)
+        else {
+          const cur = hub.store.worker(key)!
+          hub.store.patchWorker(key, { repos: { ...cur.repos, [repo]: wt } })
+        }
         hub.status.changed()
       })
       return wt.shared
@@ -477,7 +485,7 @@ async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<s
       return 'No longer following this thread: only messages that @mention you reach you now, and a mention follows it again.'
     }
     case 'trigger_rules': {
-      if (role !== 'worker') throw new ToolError('workers only')
+      if (role !== 'worker' && !solo) throw new ToolError('workers only')
       const w = hub.ws(hub.store.session(key)?.workspace ?? '')
       if (!w) throw new ToolError('workspace not found')
       const trig = effective(hub.cfg, w).trigger

@@ -21,6 +21,21 @@ export function isTrigger(x: unknown): x is Trigger {
   return (TRIGGERS as readonly unknown[]).includes(x)
 }
 
+/**
+ * Who answers a thread and does its work:
+ * - `router` (default): a read-only router (routerModel) answers, and hands anything that
+ *   changes files or runs commands to the workspace's pool of workers (workerModel).
+ * - `solo`: no router. One session per thread (workerModel, full tools, its own worktrees)
+ *   answers and does the work itself, so a request costs one session instead of two.
+ * A thread keeps the mode it started with; a change applies to new threads.
+ */
+export const THREAD_MODES = ['router', 'solo'] as const
+export type ThreadMode = (typeof THREAD_MODES)[number]
+
+export function isThreadMode(x: unknown): x is ThreadMode {
+  return (THREAD_MODES as readonly unknown[]).includes(x)
+}
+
 /** Triggers where the bot follows threads and a model judges the replies without a mention. */
 export function judged(t: Trigger | undefined): t is 'laya' | 'openrouter' {
   return t === 'laya' || t === 'openrouter'
@@ -74,8 +89,8 @@ export type HubConfig = {
   /** PATH for spawned sessions (recorded from the login shell at configure/install time). */
   path?: string
   /**
-   * How routers work with people (their persona), for workspaces without a ROUTER.md.
-   * Default: a project manager who drives requests to done (prompts.ts DEFAULT_ROUTER_PERSONA).
+   * The bot's personality (who it is, how it sounds) for workspaces without a ROUTER.md
+   * (prompts.ts personalityOf). Default: none, each role's built-in way of working alone.
    */
   routerPersona?: string
   /** Router auto-compact window (tokens); undefined = Claude Code default. */
@@ -98,6 +113,8 @@ export type HubConfig = {
    * mention until it is unfollowed; meanwhile Laya judges replies without one).
    */
   trigger: Trigger
+  /** For workspaces without their own `threadMode`: "router" (default) or "solo" (no router; see THREAD_MODES). */
+  threadMode: ThreadMode
   /**
    * Triggers "laya" and "openrouter": the hub stops following a thread by itself once
    * this many posts went by since the bot's last post there. A mention follows it
@@ -130,6 +147,7 @@ export const DEFAULT_CONFIG: HubConfig = {
   disablePlugins: [],
   tmuxSocket: 'mmhub',
   trigger: 'mention',
+  threadMode: 'router',
   unfollowAfter: 0,
   laya: DEFAULT_LAYA,
   openrouter: DEFAULT_OPENROUTER,
@@ -145,6 +163,7 @@ export function loadConfig(file: string): HubConfig {
     workerReports: raw.workerReports === 'thread' ? 'thread' : 'router',
     providers: Array.isArray(raw.providers) ? raw.providers.filter((n): n is string => typeof n === 'string') : undefined,
     trigger: isTrigger(raw.trigger) ? raw.trigger : 'mention',
+    threadMode: isThreadMode(raw.threadMode) ? raw.threadMode : DEFAULT_CONFIG.threadMode,
     unfollowAfter: typeof raw.unfollowAfter === 'number' && raw.unfollowAfter >= 0 ? Math.floor(raw.unfollowAfter) : DEFAULT_CONFIG.unfollowAfter,
     cleanupHours: hours(raw.cleanupHours) ?? DEFAULT_CONFIG.cleanupHours,
     personalWorkspaces: raw.personalWorkspaces !== false,

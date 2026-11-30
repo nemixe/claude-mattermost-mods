@@ -62,7 +62,7 @@ Read, change one key, write back pretty-printed (2 spaces). Keys:
 | key | value |
 | --- | --- |
 | `routerModel` / `workerModel` | model alias or id (defaults `sonnet` / `opus`) |
-| `routerPersona` | how routers work with people, as one text (default: a built-in project manager that drives requests to done). A workspace's own `ROUTER.md` wins over it. Running routers pick it up at `mmhub session restart routers` |
+| `routerPersona` | the bot's personality (who it is, how it sounds, like Hermes Agent's SOUL.md) for workspaces without their own `ROUTER.md`, as one text; it opens the prompt of routers and solo thread sessions (default: none, each role's built-in way of working). Running ones pick it up at `mmhub session restart routers` |
 | `routerArgs` / `workerArgs` | JSON array of extra `claude` flags (default router `["--effort","low"]`) |
 | `workerPermissionMode` | `acceptEdits` (default), `default`, `auto`, `bypassPermissions` |
 | `workerReports` | `router` (default): workers report to the thread's router, which alone posts and leaves out the process; `thread`: workers post in the thread themselves. Running sessions pick it up at `mmhub session restart all` |
@@ -73,6 +73,7 @@ Read, change one key, write back pretty-printed (2 spaces). Keys:
 | `otherAgents` | other AI agents' commands (default `hermes`, `hermes-agent`, `codex`, `gemini`, `opencode`, `aider`, `openclaw`, `cursor-agent`, `qwen`): a worker's shell command that runs one is denied unless a person in its thread named that agent; `[]` allows them all. Takes effect at `mmhub reload` |
 | `cleanupHours` | hours a worker may go without work before its own session cleans up: stops processes it left running, removes its Docker containers and images, deletes build output and `node_modules` in its worktrees, its permission prompts allowed as with `bypassPermissions` and logged (default 24; `0` = never; a workspace's `workspace.json` can override it) |
 | `workspacesDir` | where workspaces live (default `~/claude-workspaces`); afterwards run `mmhub ws template` to create `<workspacesDir>/workspace-template/`, the folder new workspaces are copied from |
+| `threadMode` | who answers threads in workspaces without their own `threadMode`: `router` (default: a read-only router answers and hands changes to workers) or `solo` (no router: one session per thread, on `workerModel` with all tools and its own worktrees, answers and does the work itself). New threads only; set it per workspace with `/mattermost-hub:workspace mode` |
 | `routerAutocompact` | token window for router auto-compaction |
 | `claudeBin` / `bunBin` / `gitBin` | absolute paths |
 | `providers` | the hub-wide provider chain — set it with `mmhub provider use --hub …` (see `providers` below) |

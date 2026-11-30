@@ -19,11 +19,18 @@
  *                                   after the current turn ends (default), or right away (--now)
  *   mmhub ws list | create <name> [description] | bind <ws> <channel-id> | unbind <channel-id> | show <name>
  *   mmhub ws template               path of <workspacesDir>/workspace-template (created if missing)
+ *   mmhub ws mode <ws> [router|solo|inherit]
+ *                                   who answers the workspace's new threads: a router that hands work to workers
+ *                                   (router), or one session per thread that does the work itself (solo, no router)
  *   mmhub ws trigger <ws> [mention|mention-only|laya|openrouter|inherit]
  *                                   which replies in the bot's threads reach it: all (mention), only those that
  *                                   @mention it (mention-only), or in threads it follows, those a judge (Laya, or a
  *                                   model through OpenRouter) finds meant for it (TRIGGER.md rules)
  *   mmhub repo add <ws> <path|git-url> [--name <n>] | rm <ws> <name>
+ *   mmhub usage [<ws>] [--since 7d|24h|2026-11-01] [--until …] [--sessions N] [--json]
+ *                                   tokens and API-price cost of the hub's sessions (from their transcripts), router
+ *                                   threads against solo threads (the A/B of ws mode), per workspace; works without
+ *                                   the hub running. --json adds the whole report as "report"
  *   mmhub lookup user <username> | lookup channel <team> <channel>   Mattermost ids
  *   mmhub agent install [--force] | uninstall
  *                                   (macOS) start the hub at login via launchd (--force: replace an agent that runs
@@ -82,17 +89,19 @@ import { paths, ROOT } from './shared/paths'
 import { SESSION_KEY_RE, type HubSnapshot, type SessionSnapshot } from './shared/snapshot'
 import { errMsg, fmtAge, isPidAlive, readEnvFile, readJson, setEnvVar, writeJsonAtomic } from './shared/util'
 import { Database } from 'bun:sqlite'
-import { isTrigger, judged, loadConfig } from './hub/config'
+import { isThreadMode, isTrigger, judged, loadConfig } from './hub/config'
 import { apiOf, modelReady, OPENROUTER_KEY, openRouterReady, type OpenRouterCall, type OpenRouterConfig } from './hub/openrouter'
-import { routerPersona } from './hub/prompts'
+import { personalityOf, PERSONALITY_FILE, PERSONALITY_MAX } from './hub/prompts'
 import {
-  buildLaunch, chooseProvider, configDirOf, cooling, DEFAULT_PROVIDER, deleteSecret, ensureConfigDir, HUB_LIST, isKind, KINDS, loadProviders,
+  baseConfigDir, buildLaunch, chooseProvider, configDirOf, cooling, DEFAULT_PROVIDER, deleteSecret, ensureConfigDir, HUB_LIST, isKind, KINDS, knownConfigDirs, loadProviders,
   loginCommand, loginState, PROVIDER_KINDS, providerChain, removeProviderFiles, saveProviders, secretNames, unusableReason, validateDef, writeSecret,
   type Health, type ProviderDef,
 } from './hub/providers'
 import { PROVIDER_UNSET, shq } from './hub/spawn'
+import { Store } from './hub/store'
+import { buildReport, parseSince, reportText } from './hub/usage'
 import { readAuthStatus, type AuthStatus } from './hub/authcheck'
-import { addRepo, bindChannel, channelsOf, effective, setWorkspaceTrigger, createWorkspace, ensureTemplate, listWorkspaces, loadBindings, loadWorkspace, personalOwner, removeRepo, setWorkspaceProviders, TEMPLATE_DIR, unbindChannel, validName } from './hub/workspaces'
+import { addRepo, bindChannel, channelsOf, effective, setWorkspaceThreadMode, setWorkspaceTrigger, createWorkspace, ensureTemplate, listWorkspaces, loadBindings, loadWorkspace, personalOwner, removeRepo, setWorkspaceProviders, TEMPLATE_DIR, unbindChannel, validName } from './hub/workspaces'
 
 const argv = process.argv.slice(2)
 const json = argv.includes('--json')
@@ -266,7 +275,7 @@ function providerSummary(p: NonNullable<HubSnapshot['workspaces'][number]['provi
 }
 
 function sessionRow(s: SessionSnapshot, now: number): string {
-  const icon = s.role === 'router' ? '🧭' : '🛠'
+  const icon = s.solo ? '⚡' : s.role === 'router' ? '🧭' : '🛠'
   let state: string = s.status
   if (s.status === 'idle') state = `idle ${fmtAge(now - s.lastActiveAt)}${s.closesAt ? ` · closes in ${fmtAge(s.closesAt - now)}` : ''}`
   if (s.status === 'stopped' && s.closedAt) state = `stopped ${fmtAge(now - s.closedAt)} ago${s.closeReason ? ` (${s.closeReason})` : ''}`
@@ -301,7 +310,7 @@ async function status(): Promise<never> {
   for (const w of snap.workspaces) {
     lines.push('', `workspace ${w.name}${w.label ? ` (${w.label})` : ''} — ${w.path}`)
     if (w.unreadable) lines.push(`  ⚠ the hub ${w.unreadable}: its sessions can't start`)
-    lines.push(`  channels: ${w.channels.map(c => c.name).join(', ') || 'none'} · repos: ${w.repos.map(r => r.name).join(', ') || 'none'}`)
+    lines.push(`  channels: ${w.channels.map(c => c.name).join(', ') || 'none'} · repos: ${w.repos.map(r => r.name).join(', ') || 'none'}${w.threadMode === 'solo' ? ' · threads: solo (no router)' : ''}`)
     if (w.provider) lines.push(`  provider: ${providerSummary(w.provider, now)}`)
     for (const s of w.sessions) lines.push(sessionRow(s, now) + (s.provider && w.provider && s.provider !== w.provider.active ? `  (on ${s.provider})` : ''))
   }
@@ -457,9 +466,23 @@ async function ws(): Promise<never> {
       const trig = loadTrigger(w.dir)
       const tr = effective(cfg, w).trigger
       console.log(`trigger${w.trigger ? '' : ' (config.json)'}: ${tr}${tr === 'openrouter' ? ` (${cfg.openrouter.model})` : ''}${judged(tr) ? ` — rules: ${trig.own ? triggerFile(w.dir) : 'built-in (no TRIGGER.md)'}` : ''}`)
-      const persona = routerPersona(cfg, w)
-      console.log(`\nrouter persona (${persona.source}):\n${persona.text}`)
+      const mode = effective(cfg, w).threadMode
+      console.log(`threads${w.threadMode ? '' : ' (config.json)'}: ${modeText(mode)}`)
+      const pers = personalityOf(cfg, w)
+      console.log(pers
+        ? `\npersonality (${pers.source}${pers.cut ? `, cut to its first ${PERSONALITY_MAX} characters` : ''}):\n${pers.text}`
+        : `\npersonality: none (no ${PERSONALITY_FILE}, no config.json routerPersona): ${mode === 'solo' ? 'thread sessions' : 'routers'} use the hub's built-in way of working alone`)
       process.exit(0)
+    }
+    case 'mode': {
+      const w = a1 ? loadWorkspace(cfg, a1) : undefined
+      const usage = 'usage: mmhub ws mode <workspace> [router|solo|inherit]'
+      if (!w) out(false, a1 ? `no workspace ${a1}` : usage)
+      const [want] = rest
+      if (want === undefined) out(true, `workspace ${w.name}: ${modeText(effective(cfg, w).threadMode)}${w.threadMode ? '' : ' (from config.json)'}`)
+      if (want !== 'inherit' && !isThreadMode(want)) out(false, usage)
+      const after = effective(cfg, setWorkspaceThreadMode(cfg, w.name, want === 'inherit' ? undefined : want)).threadMode
+      out(true, `workspace ${w.name}: ${modeText(after)}. New threads start this way; threads that already have a session keep theirs`)
     }
     case 'trigger': {
       const w = a1 ? loadWorkspace(cfg, a1) : undefined
@@ -499,6 +522,59 @@ async function ws(): Promise<never> {
     }
     default:
       out(false, `unknown: mmhub ws ${sub}`)
+  }
+}
+
+/** What a thread mode means, in a line. */
+function modeText(mode: 'router' | 'solo'): string {
+  return mode === 'solo'
+    ? 'solo — one session per thread (the worker model, all tools, its own worktrees) answers and does the work itself; no router'
+    : 'router — a read-only router answers each thread and hands changes to the workspace\'s workers'
+}
+
+/** The value after a flag (--since 7d), if given. */
+function flag(name: string): string | undefined {
+  const i = args.indexOf(name)
+  return i >= 0 ? args[i + 1] : undefined
+}
+
+async function usageReport(): Promise<never> {
+  const cfg = loadConfig(p.config)
+  const now = Date.now()
+  const since = parseSince(flag('--since') ?? '7d', now)
+  if (since === undefined) out(false, `--since: "${flag('--since')}" isn't a length of time (7d, 24h, 90m, 2w) or a date (2026-11-01)`)
+  const untilArg = flag('--until')
+  const until = untilArg === undefined ? now : parseSince(untilArg, now)
+  if (until === undefined) out(false, `--until: "${untilArg}" isn't a length of time ago or a date`)
+  if (until <= since) out(false, 'the window is empty: --since must come before --until')
+  const valued = new Set(['--since', '--until', '--sessions'])
+  const wsName = args.slice(1).find((a, i, all) => !a.startsWith('--') && !valued.has(all[i - 1] ?? ''))
+  if (!existsSync(p.db)) out(false, `no hub database yet at ${p.db}: the hub hasn't run here`)
+  const store = new Store(p.db, { readonly: true })
+  try {
+    // A workspace removed since keeps its sessions' usage in hub.db: refuse only a name nothing knows.
+    if (wsName && !loadWorkspace(cfg, wsName) && !store.sessions({ workspace: wsName }).length) out(false, `no workspace "${wsName}"`)
+    const base = baseConfigDir()
+    const dirs = knownConfigDirs(p.dir, loadProviders(p.dir), base)
+    const home = join(homedir(), '.claude')
+    if (!dirs.includes(home)) dirs.push(home)
+    const report = buildReport({
+      store, configDirs: dirs, since, until, workspace: wsName,
+      modeOf: name => {
+        const w = loadWorkspace(cfg, name)
+        return w ? effective(cfg, w).threadMode : undefined
+      },
+    })
+    const sessions = parseInt(flag('--sessions') ?? '10', 10)
+    const text = reportText(report, { sessions: Number.isFinite(sessions) ? sessions : 10 })
+    if (json) {
+      process.stdout.write(JSON.stringify({ ok: true, message: text, report }) + '\n')
+      process.exit(0)
+    }
+    console.log(text)
+    process.exit(0)
+  } finally {
+    store.close()
   }
 }
 
@@ -1226,6 +1302,7 @@ async function main(): Promise<never> {
     case 'session': return session()
     case 'ws': return ws()
     case 'repo': return repo()
+    case 'usage': return usageReport()
     case 'provider':
     case 'providers': return provider()
     case 'reload': {

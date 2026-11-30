@@ -7,7 +7,10 @@ the official Telegram channel plugin does, but with many sessions:
   gets its own cheap, read-only **router** session (Sonnet by default). By default it acts
   as a **project manager**: it clarifies what you need, hands the real work to workers,
   checks their results and tells you only what matters (results, decisions you need to
-  make, blockers), never the process. Its persona is adjustable (see [Router persona](#router-persona)).
+  make, blockers), never the process. Give it a personality with a `ROUTER.md` (see [Personality](#personality-routermd)).
+- **Or no router, per workspace.** `mmhub ws mode <ws> solo` gives each new thread one
+  session that answers and does the work itself, without a router in between (see
+  [Solo threads](#solo-threads-no-router)). `mmhub usage` compares what each costs.
 - **Workspaces.** Each workspace is a folder with its own `CLAUDE.md`, a `knowledge/`
   folder and several repos. Bind any number of channels to a workspace.
 - **A worker pool per workspace.** Routers pick the worker whose title/summary fits
@@ -481,35 +484,102 @@ within the session caps. When the pool is full, the run waits for a slot.
 
 Running sessions get the new tools and instructions at `mmhub session restart all`.
 
-## Router persona
+## Personality (`ROUTER.md`)
 
-How routers work with people is a short text added to their instructions. The first
-one found wins:
+A workspace's `ROUTER.md` is the bot's **personality** there, as `SOUL.md` is for Hermes
+Agent: who it is and how it sounds (character, voice, values, preferences), in whatever
+role. It doesn't say how to do the job; each role keeps the hub's own way of working
+under it. The first one found is used:
 
-1. `<workspace>/ROUTER.md`: that workspace's own persona (put one in
-   `workspace-template/` and every new workspace gets a copy; `{{name}}` works there too).
+1. `<workspace>/ROUTER.md`: that workspace's own (put one in `workspace-template/` and
+   every new workspace gets a copy; `{{name}}` works there too).
 2. `routerPersona` in `config.json`: for every workspace without a `ROUTER.md`.
-3. Built in: a project manager. It treats the thread's people as the client, asks before
-   it starts when scope or "done" is unclear (one question at a time, no guessing), splits
-   work into tasks for workers, tells the client what matters (not the process), checks
-   worker results against the request and answers what was asked.
+3. None: the role's built-in way of working alone.
 
-```json
-{ "routerPersona": "Act like a project manager that helps the client get whatever the task needs finished." }
+```markdown
+You are Mira. Warm, direct, a little dry. You'd rather ship a small safe change today
+than a perfect one next week, and you say so. No exclamation marks, no corporate filler.
 ```
 
-`mmhub ws show <name>` prints the persona a workspace uses and where it comes from. A
-change reaches new routers right away and running ones at their next restart:
-`mmhub session restart routers`. Claude Code fixes a session's system prompt when the
-session is created, so the hub also re-sends the current persona at every start and
-resume. The persona shapes tone and approach. Routers stay read-only, still delegate
-every change and keep to [what gets posted](#what-gets-posted).
+- **Where it goes.** It opens the system prompt of the sessions that talk to people,
+  word for word: routers and [solo thread sessions](#solo-threads-no-router). Below it,
+  each keeps its role: a router works as a project manager (clarifies what's needed, one
+  question at a time, hands the work to workers, checks their results, tells people what
+  matters and not the process); a solo session works as the engineer who does it. Where
+  the personality says otherwise about how to talk or work with people, it wins over
+  those defaults. Routers stay read-only, still delegate every change and keep to
+  [what gets posted](#what-gets-posted).
+- **Not for workers.** Like Hermes' delegated subagents, workers don't get it: they
+  report to a router, or post under their own title.
+- **Not for project facts.** Put those in `CLAUDE.md` or `knowledge/`, which every
+  session reads, workers included.
+- **Changes.** Claude Code fixes a session's system prompt when the session is created,
+  so the hub also re-sends the current personality at every start and resume: an edit
+  reaches new sessions right away and running ones at their next start
+  (`mmhub session restart routers`). `mmhub ws show <name>` prints it and where it comes
+  from. The hub uses its first 8000 characters.
 
 **The workspace's `CLAUDE.md` comes first on style.** The hub's rules on how a router
 talks and what goes in a post (tone, length, format, how much detail, when and how to
 ask) are defaults: where the workspace's `CLAUDE.md` says otherwise, routers follow
 `CLAUDE.md`, and the hub's context says so. The rest holds whatever `CLAUDE.md` says: the
 tools, what never to post (secrets, other bots), access and configuration requests.
+
+## Solo threads (no router)
+
+A router reads every message in its thread and every worker report, and writes every
+post: on a busy hub that is a real share of the usage. A workspace can do without:
+
+```bash
+mmhub ws mode <workspace> solo      # router | solo | inherit (config.json threadMode)
+```
+
+In a `solo` workspace each new thread gets **one session that answers and does the work
+itself** (⚡ in `mmhub status`, `!ws` and the panel):
+
+- It runs on `workerModel` with all tools and `workerPermissionMode`, in the workspace
+  folder. Before it changes a repo it takes its own worktree with `prepare_repo`
+  (`.worktrees/r-<id>/<repo>`, branch `mm/r-<id>`), as a worker would. Its permission
+  prompts come to the thread as 🔐 posts.
+- It keeps everything a router has: posting rules, the workspace's
+  [personality](#personality-routermd) (`ROUTER.md`) at the top of its prompt, Laya and `unfollow`,
+  scheduled jobs, `new_thread`, `add_repo`, `send_dm`, `message_workspace`, and answering
+  other workspaces' requests and private questions. Those all open a session of the
+  workspace's mode.
+- What it gives up: a worker pool shared across threads (each thread's session has
+  only its own memory), the router's effort per task (it runs at `workerModel`'s default
+  level, or `--effort` in `workerArgs`), and the worker cleanup job. It counts toward
+  `maxLiveRouters` and closes after `idleMinutes.router`, like a router.
+
+A thread keeps the mode it started with: switching a workspace changes only its new
+threads, so for an A/B test put one workspace on `solo`, keep a comparable one on
+`router`, and compare. `"threadMode": "solo"` in `config.json` makes it the default for
+every workspace without its own.
+
+### Comparing the two: `mmhub usage`
+
+```bash
+mmhub usage                          # the last 7 days, every workspace
+mmhub usage nemixe --since 30d       # one workspace; --since/--until take 24h, 2w or 2026-11-01
+mmhub usage --json                   # {"ok", "message", "report"}: the whole report as data
+```
+
+It reads the tokens each hub session spent from Claude Code's own transcripts (with
+their subagents, under every provider's config dir, each request counted once) and
+prices them at API rates. It reads `hub.db` without changing it, so it works with the
+hub up or down. For each arm (router threads = their routers plus the workspace's
+workers; solo threads = their one session), all workspaces together and then each one:
+
+- cost, threads active in the window and cost per thread, people's messages to those
+  threads and cost per message, prompt tokens (how many were cache reads) and output;
+- in the router arm, the routers' share of it: what solo threads would save;
+- cost by model, and the sessions that cost most (`--sessions N`, default 10).
+
+The dollars are API-price equivalents: a subscription's limits aren't counted in dollars,
+but they weigh models and tokens much the same way, so the arms still compare. Workers
+serve every router thread of their workspace, so the router arm is compared as a whole,
+not thread by thread. Direct sessions (`mmhub session new`) are shown apart. Messages
+older than 7 days may be missing (the hub forgets them at its next start).
 
 ## Workspace template
 
@@ -534,6 +604,8 @@ mmhub session new <workspace> [--json]                 # a direct session in the
 mmhub session <stop|wake|pin|unpin> <key> [--json]     # {"ok":bool,"message":string}
 mmhub session restart <key|all|workers|routers> [--now] # after the current turn, or right away
 mmhub ws list | create <name> [desc] | bind <ws> <channel-id> | unbind <channel-id> | show <name> | template
+mmhub ws mode <ws> [router|solo|inherit]                # who answers new threads: a router + workers, or one solo session
+mmhub usage [<ws>] [--since 7d] [--until …] [--json]    # tokens and API-price cost, router threads against solo threads
 mmhub repo add <ws> <path|git-url> [--name n] | rm <ws> <name>
 mmhub lookup user <username> | lookup channel <team> <channel>
 mmhub agent install [--force] | uninstall               # macOS: start the hub at login (launchd)
@@ -553,7 +625,7 @@ launch files), `providers.json` and `providers/<name>/` (provider logins and sec
 0700/0600).
 
 `config.json` keys (defaults): `workspacesDir` (`~/claude-workspaces`),
-`routerModel` (`sonnet`), `workerModel` (`opus`), `routerPersona` (built-in project manager), `routerArgs` (`["--effort","low"]`),
+`routerModel` (`sonnet`), `workerModel` (`opus`), `routerPersona` (none: the personality for workspaces without a `ROUTER.md`), `routerArgs` (`["--effort","low"]`),
 `workerArgs`, `workerPermissionMode` (`acceptEdits`), `workerReports` (`router`: workers report
 to the router; `thread`: they post in the thread), `idleMinutes` (`{router:30, worker:120}`,
 0 = never), `maxLiveRouters` (6), `maxLiveWorkers` (4), `maxWorkersPerWorkspace` (6),
@@ -566,12 +638,13 @@ itself, see [Lifecycle](#lifecycle); 0 = never), `busyWatchdogMinutes` (30), `ro
 `gitBin`, `path`, `tmuxSocket` (`mmhub`), `providers` (`["default"]`),
 `providerCooldownMinutes` (`{auth:60, quota:60, rate_limit:10, errors:15, channels:360}`),
 `trigger` (`mention`; or `mention-only`, `laya`, `openrouter`, see [above](#answering-without-a-mention-laya)),
+`threadMode` (`router`; or `solo`: no router, see [Solo threads](#solo-threads-no-router)),
 `unfollowAfter` (0: a thread stays followed until someone asks to stop; with `laya` or
 `openrouter`, a number makes the hub stop by itself after this many posts without one from
 the bot), `openrouter` ([above](#a-hosted-judge-openrouter)), `laya`
 (`{url: "http://127.0.0.1:11434", model: "laya", threshold: 0.45, ruleThreshold: 0.85, kindThreshold: 0.7, timeoutMs: 5000, messages: 10}`).
-A workspace's `workspace.json` can override models, permission mode, idle minutes and
-`providers` and `trigger`, and sets which workspaces may ask it (`acceptFrom`,
+A workspace's `workspace.json` can override models, permission mode, idle minutes,
+`providers`, `trigger` and `threadMode`, and sets which workspaces may ask it (`acceptFrom`,
 [above](#other-workspaces-and-dms)).
 
 ## Providers and fallback
@@ -625,6 +698,10 @@ inside the hub's tmux (`tmux -L mmhub new-session -s mmhub-login claude`, then
 | extra dirs | repos outside the workspace | `knowledge/`, `inbox/` | repos outside the workspace |
 | mod | none | `--plugin-dir session-mod` ([Effort per task](#effort-per-task)) | same as a worker |
 | always | `--mcp-config` (bridge `mmhub` + workspace `.mcp.json`) `--strict-mcp-config`, generated `--settings` (hooks + workspace settings), `--setting-sources project,local`, `--append-system-prompt-file`, `--dangerously-load-development-channels server:mmhub` | same | same |
+
+A [solo thread session](#solo-threads-no-router) is a router launched like a worker: the
+router's cwd, extra dirs, tools to post with and context, with the worker's model, tools,
+permission mode and arguments (`workerArgs`, not `routerArgs`), and no mod.
 
 **Direct sessions.** `mmhub session new <ws>` opens a session in the hub's tmux for you to
 work with yourself: a worker (`w-<id>`, titled `Direct session N`) that runs in the

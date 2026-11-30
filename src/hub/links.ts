@@ -183,7 +183,7 @@ export async function messageWorkspace(hub: Hub, key: string, a: { workspace?: s
   const target = hub.ws(a.workspace)
   if (!target) throw new ToolError(`no workspace "${a.workspace}" — list_workspaces shows them`)
   if (target.unreadable) throw new ToolError(`workspace ${target.name} can't take requests now: the hub ${target.unreadable}`)
-  if (target.name === mine) throw new ToolError(`"${mine}" is your own workspace${key.startsWith('w-') ? ': ask through your thread\'s router instead' : ': delegate to its workers instead'}`)
+  if (target.name === mine) throw new ToolError(`"${mine}" is your own workspace${key.startsWith('w-') ? ': ask through your thread\'s router instead' : hub.store.session(key)?.solo ? ': do it yourself' : ': delegate to its workers instead'}`)
   if (!accepts(target, mine)) throw new ToolError(`workspace ${target.name} doesn't take requests from ${mine} (its acceptFrom setting)`)
   const home = homeThread(hub, key, a.threadId)
   const parent = hub.store.link(home.id)

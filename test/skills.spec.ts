@@ -36,12 +36,12 @@ describe("the skills a workspace's workers have", () => {
   test("a router's context says what workers can do, with their skills", () => {
     const w = { name: 'demo', dir: '/ws/demo', description: '', repos: [] } as unknown as Parameters<typeof routerContext>[0]
     const ctx = routerContext(w, {
-      threadId: 'T1', permalink: 'http://mm/pl/T1', workers: [], persona: 'p', reports: 'router',
+      threadId: 'T1', permalink: 'http://mm/pl/T1', workers: [], personality: 'p', reports: 'router',
       skills: [{ name: 'gws-access', description: "Open Google Sheets as the bot's Google account." }],
     })
     expect(ctx).toContain('What workers can do that you can\'t: you only read Mattermost and the files here, with no logins.')
     expect(ctx).toContain('Never decide from your own try that a link, file or service is out of reach')
     expect(ctx).toContain("- gws-access: Open Google Sheets as the bot's Google account.")
-    expect(routerContext(w, { threadId: 'T1', permalink: '', workers: [], persona: 'p', reports: 'router' })).toContain('Skills workers have (the bot\'s accounts and access come with them):\n- (none)')
+    expect(routerContext(w, { threadId: 'T1', permalink: '', workers: [], personality: 'p', reports: 'router' })).toContain('Skills workers have (the bot\'s accounts and access come with them):\n- (none)')
   })
 })

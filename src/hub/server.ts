@@ -57,7 +57,8 @@ export function listen(hub: Hub, sockPath: string, control: ControlHandler): net
             return
           }
           case 'permission_request': {
-            if (!bridge || bridge.conn.role !== 'worker') return
+            // Workers ask; so does a solo thread session (a router that runs commands itself).
+            if (!bridge || (bridge.conn.role !== 'worker' && !hub.store.session(bridge.key)?.solo)) return
             const key = bridge.key
             await hub.enqueue(() => hub.onPermissionRequest(key, m))
             return

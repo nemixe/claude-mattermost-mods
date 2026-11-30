@@ -109,6 +109,8 @@ export function writeSessionFiles(o: {
   reports: 'router' | 'thread'
   /** A direct session (store.ts WorkerRow.direct): the bridge offers it no posting tools. */
   direct?: boolean
+  /** A solo thread session (store.ts SessionRow.solo): a router that does the work itself. */
+  solo?: boolean
   /** The provider's API key helper (a command printing the key), when it uses one. */
   apiKeyHelper?: string
 }): SessionFiles {
@@ -123,7 +125,7 @@ export function writeSessionFiles(o: {
       mmhub: {
         command: o.bunBin,
         args: [join(o.root, 'src', 'bridge', 'server.ts')],
-        env: { MMHUB_SESSION_KEY: o.key, MMHUB_ROLE: o.role, MMHUB_STATE_DIR: o.paths.dir, MMHUB_REPORTS: o.reports, ...(o.direct ? { MMHUB_DIRECT: '1' } : {}) },
+        env: { MMHUB_SESSION_KEY: o.key, MMHUB_ROLE: o.role, MMHUB_STATE_DIR: o.paths.dir, MMHUB_REPORTS: o.reports, ...(o.direct ? { MMHUB_DIRECT: '1' } : {}), ...(o.solo ? { MMHUB_SOLO: '1' } : {}) },
       },
     },
   }
@@ -160,10 +162,12 @@ export type LaunchSpec = {
   autocompact?: number
   /** Workers: the folder of the mod that sets each task's effort (session-mod/). */
   workerMod?: string
+  /** A solo thread session: a router launched like a worker (all tools, the worker permission mode). */
+  solo?: boolean
 }
 
 export function claudeArgs(s: LaunchSpec): string[] {
-  const roleArgs = s.role === 'router'
+  const roleArgs = s.role === 'router' && !s.solo
     ? ['--tools', 'Read,Grep,Glob', '--permission-mode', 'dontAsk', '--allowedTools', 'mcp__mmhub',
         ...(s.autocompact ? ['--autocompact', String(s.autocompact)] : [])]
     : ['--permission-mode', s.permissionMode, '--allowedTools', 'mcp__mmhub', ...(s.workerMod ? ['--plugin-dir', s.workerMod] : [])]

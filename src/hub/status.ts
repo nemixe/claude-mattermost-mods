@@ -32,6 +32,8 @@ export type SnapshotInput = {
   tmuxName: (key: string) => string
   /** The workspace's provider state (absent: not reported). */
   provider?: (w: Workspace) => WorkspaceProvider | undefined
+  /** Who answers the workspace's new threads (absent: not reported). */
+  threadMode?: (w: Workspace) => 'router' | 'solo'
   /** The provider a live session was launched with. */
   sessionProvider?: (key: string) => string | undefined
 }
@@ -74,6 +76,7 @@ export function buildSnapshot(i: SnapshotInput): HubSnapshot {
     if (retry !== undefined) out.retryAt = retry
     const prov = isLive(s.status) ? i.sessionProvider?.(s.key) : undefined
     if (prov) out.provider = prov
+    if (s.solo) out.solo = true
     return out
   }
 
@@ -92,6 +95,8 @@ export function buildSnapshot(i: SnapshotInput): HubSnapshot {
     if (owner) ws.label = `@${owner}`
     const prov = i.provider?.(w)
     if (prov) ws.provider = prov
+    const mode = i.threadMode?.(w)
+    if (mode) ws.threadMode = mode
     return ws
   })
 

@@ -491,7 +491,8 @@ export async function renderPane($: EngineInterface, e: RenderInput<'Pane'>) {
   )
 
   const sessionRow = (s: SessionSnapshot, isStopped: boolean, active?: string) => {
-    const icon = s.role === 'router' ? '🧭' : WORKER_ICON
+    // ⚡ a solo thread session: no router above it, it does the work itself.
+    const icon = s.solo ? '⚡' : s.role === 'router' ? '🧭' : WORKER_ICON
     const marks = [
       s.pendingPermissions > 0 ? `🔐${s.pendingPermissions}` : '',
       s.pinned ? '📌' : '',
@@ -619,7 +620,7 @@ export async function renderPane($: EngineInterface, e: RenderInput<'Pane'>) {
           </>
         ) : (
           <Text dimColor wrap="truncate-end">
-            {`${channels || 'no channels'} · ${repos} ${repos === 1 ? 'repo' : 'repos'}`}
+            {`${channels || 'no channels'} · ${repos} ${repos === 1 ? 'repo' : 'repos'}${w.threadMode === 'solo' ? ' · solo threads' : ''}`}
           </Text>
         )}
         {provider && !w.unreadable ? (

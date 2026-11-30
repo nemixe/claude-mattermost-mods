@@ -125,9 +125,13 @@ async function added(hub: Hub, key: string, w: Workspace, r: RepoRef, who: strin
     external
       ? `It is outside the workspace folder, so sessions read it only after a restart: you restart after this turn, with your memory${others ? `, and so ${others === 1 ? 'does 1 other live session' : `do ${others} other live sessions`} of the workspace` : ''}.`
       : 'You can read it now (Read/Grep/Glob).',
-    git
-      ? `Workers get their own checkout with prepare_repo(repo="${r.name}"): name the repo in the task when you delegate.`
-      : `It isn't a git repo: workers share the folder as it is (prepare_repo(repo="${r.name}") gives them its path).`,
+    hub.store.session(key)?.solo
+      ? git
+        ? `Before you change it, get your own checkout with prepare_repo(repo="${r.name}").`
+        : `It isn't a git repo: sessions share the folder as it is (prepare_repo(repo="${r.name}") gives you its path).`
+      : git
+        ? `Workers get their own checkout with prepare_repo(repo="${r.name}"): name the repo in the task when you delegate.`
+        : `It isn't a git repo: workers share the folder as it is (prepare_repo(repo="${r.name}") gives them its path).`,
     'Nothing was posted: tell the person yourself with reply, in a line.',
   ].join(' ')
 }

@@ -1,6 +1,6 @@
 ---
 name: workspace
-description: Manage Mattermost hub workspaces — create one, bind channels to it, add or remove repos, edit its CLAUDE.md and knowledge, set per-workspace models, idle timeouts and Claude Code providers (its own login or key, with fallback), choose which other workspaces may send it requests, let the Laya model decide when the bot answers without an @mention (TRIGGER.md rules) or a hosted model through OpenRouter (trigger openrouter), or have it answer only when @mentioned (mention-only), set up scheduled jobs (recurring instructions to its router, "cron"), see its sessions. Use when the user asks to create a workspace, connect a channel or repo, give a workspace its own Claude login or API key, set its fallback providers, limit which workspaces can ask it, make the bot answer without being mentioned, make it answer only when mentioned (stop replying to every message in its threads), use an OpenRouter model to decide when it answers, edit its trigger rules, schedule recurring work or a cron job for the bot, or change how a workspace's sessions run.
+description: Manage Mattermost hub workspaces — create one, bind channels to it, add or remove repos, edit its CLAUDE.md and knowledge, give the bot a personality there (ROUTER.md, like a Hermes SOUL.md), set per-workspace models, idle timeouts and Claude Code providers (its own login or key, with fallback), choose which other workspaces may send it requests, let the Laya model decide when the bot answers without an @mention (TRIGGER.md rules) or a hosted model through OpenRouter (trigger openrouter), or have it answer only when @mentioned (mention-only), set up scheduled jobs (recurring instructions to its router, "cron"), run its threads without routers (solo mode, e.g. to A/B test what routers cost), compare what its sessions cost (usage report), see its sessions. Use when the user asks to create a workspace, set or change the bot's personality, voice or tone, connect a channel or repo, give a workspace its own Claude login or API key, set its fallback providers, limit which workspaces can ask it, make the bot answer without being mentioned, make it answer only when mentioned (stop replying to every message in its threads), use an OpenRouter model to decide when it answers, edit its trigger rules, schedule recurring work or a cron job for the bot, turn routers off or on for a workspace (one session per thread instead of a router plus workers), see what its sessions cost or compare router and solo threads (usage, tokens), or change how a workspace's sessions run.
 user-invocable: true
 allowed-tools:
   - Read
@@ -27,9 +27,9 @@ A workspace is a folder `<workspacesDir>/<name>/` (default `~/claude-workspaces`
 
 | path | what |
 | --- | --- |
-| `workspace.json` | `{name, description, baseRef?, repos:[{name,path}], routerModel?, workerModel?, workerPermissionMode?, idleMinutes?:{router,worker}, cleanupHours?, providers?:[…], acceptFrom?:[…], trigger?}` |
+| `workspace.json` | `{name, description, baseRef?, repos:[{name,path}], routerModel?, workerModel?, workerPermissionMode?, idleMinutes?:{router,worker}, cleanupHours?, providers?:[…], acceptFrom?:[…], trigger?, threadMode?}` |
 | `CLAUDE.md` | instructions every session in the workspace loads |
-| `ROUTER.md` | optional: this workspace's router persona, i.e. how its routers work with people (else config.json `routerPersona`, else the built-in project manager) |
+| `ROUTER.md` | optional: the bot's personality in this workspace, like Hermes Agent's SOUL.md: who it is and how it sounds (character, voice, values, preferences). It opens the prompt of its routers and solo thread sessions word for word, above their role's built-in way of working; workers don't get it. Else config.json `routerPersona`, else none |
 | `knowledge/` | shared notes: routers read them, workers add to them |
 | `TRIGGER.md` | optional: when the bot answers without an @mention (trigger `laya`): an `## Answer` and a `## Don't answer` list. Workers change it with their `trigger_rules` tool |
 | `.claude/settings.json` | permission rules for its sessions (e.g. `"allow": ["Bash(npm test:*)"]`) |
@@ -71,7 +71,29 @@ Arguments passed: `$ARGUMENTS`
   `workerPermissionMode`, `idleMinutes.router`, `idleMinutes.worker`, `cleanupHours` (hours
   without work before a worker cleans up its processes, containers, images and build output;
   0 = never), `baseRef`, `description`,
-  `acceptFrom`, `trigger`. Read, change, write (2-space JSON). New and resumed sessions pick it up.
+  `acceptFrom`, `trigger`, `threadMode`. Read, change, write (2-space JSON). New and resumed sessions pick it up.
+- **`mode <workspace> [router|solo|inherit]`**: who answers the workspace's threads.
+  `router` (default): each thread gets a read-only router (`routerModel`) that answers and
+  hands anything that changes files or runs commands to the workspace's workers. `solo`: no
+  router. Each thread gets one session that answers and does the work itself: on
+  `workerModel`, with all tools and `workerPermissionMode`, in its own worktrees (branch
+  `mm/r-<id>`, through `prepare_repo`), with 🔐 prompts in its thread. That saves the
+  router's own usage (it reads every message and every worker report) at the cost of a
+  worker pool shared across threads, the router's effort choice per task (the session
+  runs at `workerModel`'s default, or `--effort` in `workerArgs`) and the worker cleanup
+  job. A thread keeps the mode it started with, so for an A/B test set one workspace to
+  `solo` and leave a comparable one on `router`. `inherit` goes back to config.json
+  `threadMode`. Run `mmhub ws mode <ws> <mode>`; without a mode it shows the current one.
+  Solo sessions count toward `maxLiveRouters` and close after `idleMinutes.router`.
+- **`usage [<workspace>]`**: what the sessions cost, to compare the two modes. Run
+  `mmhub usage [<ws>] [--since 7d|24h|2026-11-01] [--until …]` (default: the last 7 days)
+  and show its output. It reads the sessions' own transcripts (no hub needed) and prices
+  their tokens at API rates: per arm (router threads = routers plus the workspace's
+  workers; solo threads) the cost, threads and cost per thread, messages and cost per
+  message, the routers' share of the router arm, cost by model and the costliest
+  sessions. Say the dollars are API-price equivalents, not a subscription's limits, but
+  that the two arms still compare; compare the arms as a whole (workers serve every router
+  thread); and messages older than 7 days may be missing. `--json` gives it as data.
 - **`trigger <workspace> openrouter`**: like `laya` below (follow, unfollow, `TRIGGER.md`,
   the two-person rule), but a hosted model judges, through OpenRouter: no GPU, any
   language, a small cost per judged reply. Before turning it on, tell the user plainly
@@ -152,10 +174,14 @@ Arguments passed: `$ARGUMENTS`
   `.claude/settings.json` `permissions.allow` (e.g. `Bash(npm test:*)`), so workers
   stop prompting for it in Mattermost.
 - **`claude-md <workspace>`**: open and edit its `CLAUDE.md` with the user.
-- **`persona <workspace> [text]`**: show the current persona (`mmhub ws show <workspace>`
-  prints it and its source), or write `text` to the workspace's `ROUTER.md` (help the
-  user phrase it: role, how to treat people, how to drive work to done). Then
-  `mmhub session restart routers` so running routers use it after their current turn.
+- **`persona <workspace> [text]`** (or `personality`): show the current personality
+  (`mmhub ws show <workspace>` prints it and its source), or write `text` to the
+  workspace's `ROUTER.md`. Help the user phrase it as a personality, like a Hermes
+  `SOUL.md`: who the bot is, its voice and tone, what it values, how it treats people,
+  its preferences. Leave out how to do the job (the hub gives routers and solo sessions
+  their own) and project facts (those go in `CLAUDE.md` or `knowledge/`, which workers
+  read too). Then `mmhub session restart routers` so running routers and solo sessions
+  use it after their current turn.
 - **`providers <workspace> [name…]`**: which login or API the workspace's sessions
   run on, in fallback order. With no names: show `mmhub ws show <workspace>` (its
   chain and the active provider) and `mmhub provider list`. With names: `mmhub

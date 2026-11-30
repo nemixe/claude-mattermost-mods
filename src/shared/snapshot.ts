@@ -33,6 +33,8 @@ export type SessionSnapshot = {
   retryAt?: number
   /** The provider a live session was launched with (it moves to the workspace's active one when it restarts). */
   provider?: string
+  /** A thread's only session, which does the work itself (its workspace's threadMode was "solo" when the thread started). */
+  solo?: boolean
 }
 
 /** How a provider authenticates: "default" is the hub's own environment and login. */
@@ -75,6 +77,8 @@ export type WorkspaceSnapshot = {
   sessions: SessionSnapshot[]
   /** Which provider the workspace's sessions run on. */
   provider?: WorkspaceProvider
+  /** Who answers its new threads: a router that hands work to workers, or one solo session per thread. */
+  threadMode?: 'router' | 'solo'
 }
 
 export type HubSnapshot = {
