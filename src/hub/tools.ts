@@ -12,7 +12,7 @@ import type { Hub } from './hub'
 import { isLive } from './lifecycle'
 import { loadTrigger, MAX_RULES, RULE_MAX_CHARS, saveTrigger, triggerFile, usableRules } from './laya'
 import { listSchedulesTool, scheduleTool, unscheduleTool } from './jobs'
-import { actOnPage, admitToMeeting, beginCapture, presentInMeeting, viewText, waitForCapture, type PageAct, endMeeting, joinMeeting, joinText, liveMeetingOf, MeetingError, sayInMeeting } from './meetings'
+import { admitToMeeting, beginCapture, lookAtScreen, presentInMeeting, screenText, waitForCapture, endMeeting, joinMeeting, joinText, liveMeetingOf, MeetingError, sayInMeeting } from './meetings'
 import { answerRequest, forwardAnswer, linkedTo, listWorkspacesText, messageWorkspace, sendDM } from './links'
 import { inDM, setFollowing } from './trigger'
 import type { MMPost } from './mattermost'
@@ -460,51 +460,43 @@ async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<s
         }
       })
     }
+    case 'meeting_screen': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      const { m, req } = await hub.enqueue(() => {
+        try {
+          return lookAtScreen(hub, thread.id)
+        } catch (err) {
+          if (err instanceof MeetingError) throw new ToolError(err.message)
+          throw err
+        }
+      })
+      const o = await waitForCapture(m.code, 'screen', req.id, 20_000)
+      if (!o) throw new ToolError("the capture browser didn't answer in 20 s: try again in a moment")
+      if (!o.ok) throw new ToolError(screenText(m, o))
+      return screenText(m, o)
+    }
     case 'meeting_present': {
       if (role !== 'router') throw new ToolError('routers only')
       const thread = threadFor(hub, key, a)
       const stop = a.stop === true
-      const target = str(a, 'url', false) ?? str(a, 'path', false)
-      if (!stop && !target) throw new ToolError('give url (a web page) or path (a file on this machine), or stop: true')
+      const space = typeof a.space === 'number' ? a.space : typeof a.space === 'string' && /^\d+$/.test(a.space.trim()) ? Number(a.space) : undefined
+      if (!stop && space === undefined) throw new ToolError('give space (the taskSpaceId of your ego-browser space showing what to share), or stop: true')
       const { m, req } = await hub.enqueue(() => {
         try {
-          return presentInMeeting(hub, thread.id, stop ? null : target!)
+          return presentInMeeting(hub, thread.id, stop ? null : space!)
         } catch (err) {
           if (err instanceof MeetingError) throw new ToolError(err.message)
           throw err
         }
       })
-      // Wait for the capture, so the router sees what the meeting now sees.
+      // Wait for the capture, so the session knows the meeting sees it.
       const o = await waitForCapture(m.code, 'present', req.id, 40_000)
-      if (!o) return `asked the capture browser to ${req.url ? `present ${req.url}` : 'stop presenting'}; it hasn't said yet (you hear if it fails, kind="meeting_present_done").`
-      if (!o.ok) throw new ToolError(`couldn't ${req.url ? `present ${req.url}` : 'stop presenting'}: ${o.why}`)
-      return req.url ? `Presenting in meeting ${m.code}. ${viewText(o.view)}\nScroll, find, click or type there with meeting_page.` : `Stopped presenting in meeting ${m.code}.`
-    }
-    case 'meeting_page': {
-      if (role !== 'router') throw new ToolError('routers only')
-      const thread = threadFor(hub, key, a)
-      const scroll = str(a, 'scroll', false)
-      if (scroll !== undefined && !['down', 'up', 'top', 'bottom'].includes(scroll)) throw new ToolError('scroll: down, up, top or bottom')
-      const act: PageAct = {
-        ...(scroll ? { scroll: scroll as PageAct['scroll'] } : {}),
-        ...(str(a, 'find', false) ? { find: str(a, 'find', false)!.slice(0, 200) } : {}),
-        ...(str(a, 'click', false) ? { click: str(a, 'click', false)!.slice(0, 200) } : {}),
-        ...(typeof a.type === 'string' ? { type: a.type.slice(0, 2000) } : {}),
-        ...(str(a, 'into', false) ? { into: str(a, 'into', false)!.slice(0, 200) } : {}),
-        ...(a.enter === true ? { enter: true } : {}),
-        ...(a.back === true ? { back: true } : {}),
-      }
-      const { m, req } = await hub.enqueue(() => {
-        try {
-          return actOnPage(hub, thread.id, act)
-        } catch (err) {
-          if (err instanceof MeetingError) throw new ToolError(err.message)
-          throw err
-        }
-      })
-      const o = await waitForCapture(m.code, 'page', req.id, 30_000)
-      if (!o) return "the capture browser hasn't done it yet; call meeting_page again in a moment to see the screen."
-      return `${o.ok ? 'Done.' : `Not done: ${o.why}.`} ${viewText(o.view)}`
+      if (!o) return `asked the capture browser to ${req.space ? `share browser space ${req.space}` : 'stop sharing'}; it hasn't said yet (you hear if it fails, kind="meeting_present_done").`
+      if (!o.ok) throw new ToolError(`couldn't ${req.space ? `share browser space ${req.space}` : 'stop sharing'}: ${o.why}`)
+      return req.space
+        ? `Sharing a tab of browser space ${req.space} in meeting ${m.code}${o.shown ? `: ${o.shown.title || o.shown.url} — ${o.shown.url}` : ''}. It's a real tab share: everything you do in that tab shows, live. It stays on that tab: to show another, call meeting_present again. Keep it open; finish() the space only after meeting_present(stop: true).`
+        : `Stopped sharing in meeting ${m.code}.`
     }
     case 'leave_meeting': {
       if (role !== 'router') throw new ToolError('routers only')

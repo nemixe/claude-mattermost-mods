@@ -57,6 +57,9 @@
  *                                   captions get right: a line with one goes to the router without the judge
  *   mmhub meeting capture restart <code|link>
  *                                   a new run of a live meeting's capture (after an update): it takes over the tab
+ *   mmhub ego [status] | restart [--force]
+ *                                   ego lite, the browser meetings run in: whether it can share a tab with no dialog
+ *                                   (meeting_present needs it), and quit and open it again with that on
  *   mmhub meeting capture [ego-browser|off]
  *                                   who reads a joined meeting's captions: the hub, through ego browser (signed in to
  *                                   your Google account; it joins with mic and camera off), or another source (off)
@@ -108,7 +111,7 @@ import { errMsg, fmtAge, isPidAlive, readEnvFile, readJson, setEnvVar, writeJson
 import { Database } from 'bun:sqlite'
 import { DEFAULT_DECIDE_PORT, isThreadMode, isTrigger, judged, JUDGES, loadConfig } from './hub/config'
 import { decideKeyFile, ensureDecideKey } from './hub/decideapi'
-import { egoBrowserBin } from './hub/capture'
+import { EGO_APP, EGO_SHARE_SWITCH, egoBrowserBin, egoProcess, egoShareMarker, SHARE_MARKER } from './hub/capture'
 import { apiOf, modelReady, OPENROUTER_KEY, openRouterReady, type OpenRouterCall, type OpenRouterConfig } from './hub/openrouter'
 import { personalityOf, PERSONALITY_FILE, PERSONALITY_MAX } from './hub/prompts'
 import {
@@ -138,6 +141,34 @@ async function controlOp(op: string, a: Record<string, unknown> = {}, timeoutMs 
   const r = await roundTrip(p.sock, { t: 'control', id: 1, op, args: a }, timeoutMs)
   if (r.t !== 'result') throw new Error('unexpected answer from the hub')
   return r
+}
+
+/** mmhub ego: ego lite with tab sharing on (meeting_present shares a tab with no dialog). */
+async function ego(): Promise<never> {
+  const sub = args[1] ?? 'status'
+  const state = () => {
+    const line = egoProcess()
+    if (!line) return `${EGO_APP} isn't running`
+    const marker = egoShareMarker(line)
+    return marker ? `${EGO_APP} runs with tab sharing on (marker "${marker}"): meeting_present shares a tab with no dialog` : `${EGO_APP} runs without tab sharing: meeting_present can't share. Turn it on: mmhub ego restart`
+  }
+  if (sub === 'status') out(true, state())
+  if (sub !== 'restart') out(false, 'usage: mmhub ego [status] | restart [--force]')
+  if (!argv.includes('--force') && (await hubRunning())) {
+    const r = await controlOp('meeting', { op: 'list' }).catch(() => undefined)
+    const live = Array.isArray(r?.data) ? (r!.data as { status?: string; code?: string }[]).filter(m => m.status === 'live') : []
+    if (live.length) out(false, `meeting(s) ${live.map(m => m.code).join(', ')} run in ${EGO_APP}: restarting it drops them from the call. End them first (mmhub meeting end <code>), or add --force`)
+  }
+  const running = () => !!egoProcess()
+  if (running()) {
+    Bun.spawnSync(['osascript', '-e', `tell application "${EGO_APP}" to quit`])
+    for (let i = 0; i < 40 && running(); i++) await Bun.sleep(500)
+    if (running()) out(false, `${EGO_APP} didn't quit (a dialog may be asking): quit it yourself, then run mmhub ego restart again`)
+  }
+  const o = Bun.spawnSync(['open', '-a', EGO_APP, '--args', `${EGO_SHARE_SWITCH}=${SHARE_MARKER}`])
+  if (o.exitCode !== 0) out(false, `couldn't open ${EGO_APP}: ${o.stderr.toString().trim()}`)
+  for (let i = 0; i < 40 && !egoShareMarker(); i++) await Bun.sleep(500)
+  out(!!egoShareMarker(), `${state()}. Your tabs and sign-ins come back as ego lite restores them. Opening ego lite from the Dock or Finder later starts it without tab sharing: run mmhub ego restart again then.`)
 }
 
 async function hubRunning(): Promise<boolean> {
@@ -1415,6 +1446,7 @@ async function main(): Promise<never> {
       const r = await controlOp('meeting', { op, code: args[2], all: argv.includes('--all') })
       return out(r.ok, r.text ?? r.error ?? '')
     }
+    case 'ego': return ego()
     case 'start': return start()
     case 'stop': return stop()
     case 'status': return status()

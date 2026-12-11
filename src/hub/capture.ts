@@ -83,6 +83,23 @@ export function buildCaptureScript(c: CaptureConfig): string {
   return `// Written by the Mattermost hub (src/hub/capture.ts) for meeting ${c.code}. Holds the hub's local API key: keep it private.\n${tracker}\n${main.replace('/*CONFIG*/null', () => JSON.stringify(c))}`
 }
 
+/** The ego lite app, and the switch that lets a tab be shared with no dialog (meeting_present). */
+export const EGO_APP = 'ego lite'
+export const EGO_SHARE_SWITCH = '--auto-select-tab-capture-source-by-title'
+/** The title marker `mmhub ego restart` starts ego lite with. */
+export const SHARE_MARKER = 'mmhub-share'
+
+/** ego lite's running main process, if any: the command line `ps` shows for it. */
+export function egoProcess(ps: () => string = () => Bun.spawnSync(['ps', '-axo', 'command']).stdout.toString()): string | null {
+  return ps().split('\n').find(l => l.includes(`${EGO_APP}.app/Contents/MacOS/${EGO_APP}`)) ?? null
+}
+
+/** The title marker ego lite runs with (it shares that tab with no dialog), or null. */
+export function egoShareMarker(line: string | null = egoProcess()): string | null {
+  const m = line ? new RegExp(`${EGO_SHARE_SWITCH}=(\\S+)`).exec(line) : null
+  return m ? m[1]! : null
+}
+
 /** The ego-browser command: `meetings.egoBrowserBin`, else on the hub's PATH. */
 export function egoBrowserBin(cfg: HubConfig): string | undefined {
   if (cfg.meetings.egoBrowserBin) return existsSync(cfg.meetings.egoBrowserBin) ? cfg.meetings.egoBrowserBin : undefined

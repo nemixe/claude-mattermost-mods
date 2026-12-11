@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { ALIVE_WITHIN_MS, buildCaptureScript, captureFiles, captureUnavailable, keepCapture, KILL_AFTER_MS, MAX_STARTS, startCapture, type CaptureHub } from '../src/hub/capture'
+import { ALIVE_WITHIN_MS, buildCaptureScript, captureFiles, captureUnavailable, egoProcess, egoShareMarker, keepCapture, KILL_AFTER_MS, MAX_STARTS, startCapture, type CaptureHub } from '../src/hub/capture'
 import { createTracker, flushAll, observe, seed, sentState, unsent } from '../src/hub/capture/tracker'
 import { DEFAULT_CONFIG, DEFAULT_MEETINGS, loadConfig, type HubConfig } from '../src/hub/config'
 import { paths } from '../src/shared/paths'
@@ -146,4 +146,13 @@ describe('config', () => {
     expect(m.idleEndMinutes).toBe(5)
     expect(loadConfig(join(dir, 'missing.json')).meetings.capture).toBe('off')
   })
+})
+
+test("ego lite's share marker comes from the switch it was started with", () => {
+  const app = '/Applications/ego lite.app/Contents/MacOS/ego lite'
+  expect(egoShareMarker(`${app} --auto-select-tab-capture-source-by-title=mmhub-share`)).toBe('mmhub-share')
+  expect(egoShareMarker(app)).toBeNull()
+  expect(egoShareMarker(egoProcess(() => '/usr/bin/foo'))).toBeNull()
+  const ps = () => [`/usr/bin/foo`, `${app} --auto-select-tab-capture-source-by-title=x1`, `${app.replace('MacOS/ego lite', 'Frameworks/ego Helper')} --type=gpu`].join('\n')
+  expect(egoShareMarker(egoProcess(ps))).toBe('x1')
 })

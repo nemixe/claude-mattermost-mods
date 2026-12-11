@@ -452,15 +452,34 @@ Its router calls `join_meeting`, and from then on:
 - **What people write in Meet's chat counts too.** The capture keeps the chat panel open
   and sends each new message (not its own) to the hub, written to the transcript as
   `Ami (chat): …` and judged the same way as a caption: one judge for both.
-- **It can present.** `meeting_present` shares a web page or a file on the machine (an
-  HTML page a worker made, an image, a PDF) as the meeting's screen share: the capture
-  opens it in another ego task space and draws it into Meet's presentation about once a
-  second. Meet asks the page for a screen and gets that drawing instead, so the desktop
-  itself is never shared. `stop: true` ends it; someone stopping it in Meet is reported.
-  `meeting_page` works the page like a person presenting: scroll, find text, click a
-  link or button by its text, type into a field, go back. Both tools wait for the
-  capture and return what is on screen (text in view, what can be clicked), so the
-  router sees what the meeting sees.
+- **It shares a tab of its own browser, for real.** The meeting's session works the
+  browser as it always does (ego-browser: pages, files, Google Slides, forms, typing),
+  then `meeting_present(space)` shares that ego task space's active tab with Meet's own
+  screen sharing: smooth video, without the tab's sound (the capture asks Chrome for
+  the video only, whatever Meet asks for). It stays on that tab (navigating in it
+  shows); calling again shares another. Chrome normally asks a person which tab to
+  share. ego lite started with `--auto-select-tab-capture-source-by-title=mmhub-share`
+  shares the tab whose title has that marker instead, so the capture puts the marker in
+  the tab's title for the few seconds the share takes to start, then takes it off. It
+  never opens, clicks, types in or closes anything in the session's browser. Shares in
+  several meetings start one at a time (the hub's share lock), then run side by side.
+  Without the switch nothing is shared (the tool says so): `mmhub ego restart` quits
+  ego lite and opens it again with it (it refuses while a meeting is live, unless
+  `--force`), and `mmhub ego` says whether it is on. Opening ego lite from the Dock
+  starts it without the switch. `stop: true` ends a share; someone stopping it in Meet,
+  or the session closing the tab or space, is reported.
+- **It pauses for sensitive information.** Its instructions say everyone in the call
+  sees the shared tab: before passwords, keys, one-time codes, private messages,
+  personal, payment or account details would show there, it stops the share
+  (`stop: true`) or does that step in another tab (the share stays on its one tab), and
+  shares again once the screen is clean. It never types a secret into the shared tab, and
+  asks in the chat before showing something sensitive someone asked to see.
+- **It can see what someone presents.** When someone asks about their own shared screen
+  ("what do you see?", "apa ini?"), `meeting_screen` has the capture, which is in the
+  call, save a frame of the biggest live video on Meet's page (a presentation shows
+  big), up to 1600 px wide, as `meetings/screens/<code>-<n>.jpg` next to the transcript.
+  The tool returns the path and who Meet says presents; the session reads the image.
+  With no presentation to read, the picture is the meeting as the capture sees it.
 - **An assistant, not a narrator.** In the meeting the router just does what it is asked:
   it doesn't announce what it does or can't do, and writes only answers, or one short
   question when it needs to know what someone wants.
@@ -530,10 +549,11 @@ GET  /v1/meetings/<code>/chat     → {"messages": [{"id": 1, "text": "…"}]}  
 POST /v1/meetings/<code>/lobby    {"waiting": ["Ami"]}                       who waits to join
 GET  /v1/meetings/<code>/admit    → {"requests": [{"id": 1, "name": "Ami"}]}  whom the thread let in
 POST /v1/meetings/<code>/admit    {"done": [{"id": 1, "name": "Ami"}], "failed": [{"id": 2, "why": "…"}]}
-GET  /v1/meetings/<code>/present  → {"id": 3, "url": "https://…" | null}      what to present (null: nothing)
-POST /v1/meetings/<code>/present  {"id": 3, "ok": true, "view": {…}} | {"id": 3, "ok": false, "why": "…", "stopped"?: true}
-GET  /v1/meetings/<code>/page     → {"requests": [{"id": 1, "act": {"click": "Next"}}]}   things to do on the presented page
-POST /v1/meetings/<code>/page     {"id": 1, "ok": true, "view": {"url", "title", "scrolled", "text", "clickable", "fields"}}
+GET  /v1/meetings/<code>/present  → {"id": 3, "space": 12 | null, "marker": "mmhub-share" | null}   the ego task space to share, and ego lite's share marker
+GET  /v1/meetings/<code>/screen   → {"requests": [{"id": 1}]}   looks at what someone presents (meeting_screen)
+POST /v1/meetings/<code>/screen   {"id": 1, "ok": true, "how": "video" | "tab", "presenter"?: "Ami", "data": "<base64 JPEG>"} (up to 8 MB)
+POST /v1/meetings/<code>/sharelock {} | {"release": true} → {"ok": true}   one meeting starts a share at a time (held at most 20 s)
+POST /v1/meetings/<code>/present  {"id": 3, "ok": true, "shown": {"title", "url"}} | {"id": 3, "ok": false, "why": "…", "stopped"?: true}
 POST /v1/meetings/<code>/chat     {"sent": [1], "failed": [{"id": 2, "why": "…"}]}
 ```
 

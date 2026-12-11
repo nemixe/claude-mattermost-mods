@@ -33,11 +33,9 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
-import { isAbsolute, join } from 'path'
-import { pathToFileURL } from 'url'
-import { expandHome } from '../shared/paths'
+import { dirname, join } from 'path'
 import { errMsg, fmtAge, log, safeName } from '../shared/util'
-import { captureUnavailable, keepCapture, startCapture, stopCapture, type CaptureHub, type CaptureState } from './capture'
+import { captureUnavailable, egoShareMarker, keepCapture, startCapture, stopCapture, type CaptureHub, type CaptureState } from './capture'
 import type { HubConfig } from './config'
 import type { Workspace } from './workspaces'
 export { DEFAULT_MEETINGS, type MeetingsConfig } from './config'
@@ -74,10 +72,10 @@ export type MeetingRow = {
   lobby?: string[]
   /** Requests to let people in (meeting_admit), the latest ones. */
   admits?: AdmitRequest[]
-  /** What the router last asked the capture to present (meeting_present; url null: stop). */
+  /** What the session last asked the capture to share (meeting_present; space null: stop). */
   present?: PresentRequest
-  /** Things to do on the presented page (meeting_page), the latest ones. */
-  pageActs?: PageActRequest[]
+  /** Looks at what someone presents (meeting_screen), the latest ones. */
+  screens?: ScreenRequest[]
   /**
    * The meeting's own session (hub.ts createMeetingSession): it hears the meeting, acts for
    * the people in it, and posts the summary in the thread. Without one, the thread's own.
@@ -85,14 +83,16 @@ export type MeetingRow = {
   sessionKey?: string
 }
 
-/** One thing to do on the presented page, as a person presenting would. */
-export type PageAct = { scroll?: 'down' | 'up' | 'top' | 'bottom'; find?: string; click?: string; type?: string; into?: string; enter?: boolean; back?: boolean }
-export type PageActRequest = { id: number; act: PageAct; at: number; doneAt?: number; failed?: string }
-/** What the presented page shows, as the capture read it. */
-export type PageView = { url: string; title: string; scrolled: number; text: string; clickable: string[]; fields: string[] }
+/**
+ * The session's own ego-browser space to share in the meeting, or none (space null: stop).
+ * The capture only watches its active tab: the session works it as it always does.
+ */
+export type PresentRequest = { id: number; space: number | null; at: number; doneAt?: number; failed?: string; stopped?: boolean }
+/** A look at what someone presents in the meeting (meeting_screen): the capture saves a frame. */
+export type ScreenRequest = { id: number; at: number; doneAt?: number; file?: string; presenter?: string; how?: 'video' | 'tab'; failed?: string }
 
-/** A page to present in the meeting, or none (url null: stop presenting). */
-export type PresentRequest = { id: number; url: string | null; at: number; doneAt?: number; failed?: string; stopped?: boolean }
+/** The tab people see, as the capture found it. */
+export type Shown = { title: string; url: string }
 
 /** A request to let someone in from the lobby (no name: the one person waiting). */
 export type AdmitRequest = { id: number; name?: string; at: number; doneAt?: number; admitted?: string; failed?: string }
@@ -560,7 +560,7 @@ function lineText(m: MeetingRow, l: CaptionLine, before: { user: string; text: s
   return [
     `[Live meeting ${m.code} (Google Meet), joined from this thread. ${said}, and the judge found it meant for you (${v.p.toFixed(2)}, ${v.why}); it may be wrong, so answer only when it really asks you something.`,
     m.capture
-      ? `The people in the meeting are people of this thread: do for them whatever you would for a person here (look things up, hand work to a worker, admit someone, show a page with meeting_present and scroll, click or type on it with meeting_page, and so on), and answer them in the meeting's chat with meeting_chat, short (Meet takes ${CHAT_MAX} characters). Be an assistant, not a narrator: just do it — never say what you are doing, did, or can't do (the screen shows it). Write only an answer, or one short question when you need to know what they want ("Which part do you want to see?"); often nothing at all. Don't post in this thread about the meeting: it gets the summary when the meeting ends, and only what someone asks to have posted here. A long result goes in a file you present with meeting_present, or in this thread when they ask for it.`
+      ? `The people in the meeting are people of this thread: do for them whatever you would for a person here (look things up, hand work to a worker, admit someone, share your screen: work the page in your own browser and share that browser space with meeting_present; see what someone presents with meeting_screen, and so on), and answer them in the meeting's chat with meeting_chat, short (Meet takes ${CHAT_MAX} characters). Be an assistant, not a narrator: just do it — never say what you are doing, did, or can't do (the screen shows it). Write only an answer, or one short question when you need to know what they want ("Which part do you want to see?"); often nothing at all. Don't post in this thread about the meeting: it gets the summary when the meeting ends, and only what someone asks to have posted here. A long result goes in a file you present with meeting_present, or in this thread when they ask for it. When someone asks about what they are showing on their own screen (\"what do you see?\", \"apa ini?\", \"cek layar saya\"), look with meeting_screen and read the image it returns before you answer. Everyone in the call sees the tab you share. Before anything sensitive would show in it — passwords, keys or tokens, one-time codes, private messages or email, personal data (addresses, ID or phone numbers), payment or bank details, account or admin settings, anything someone asked to keep private — pause the share first (meeting_present(stop: true)), or do that step in another tab: the share stays on its one tab, so other tabs aren't seen. Share again once the screen is clean. Never type a secret into the shared tab. If someone asks to see something sensitive, ask in the chat whether everyone in the call may see it before you show it.`
       : "This meeting's captions come from another source, which can't post in its chat: answer in this thread with reply.",
     `The whole transcript so far (captions, and chat messages marked "(chat)") is ${m.file}: read it when you need more than the lines below.${missed ? ` ${missed} earlier line(s) couldn't be judged (the judge failed): they are only in the transcript.` : ''}]`,
     '',
@@ -733,11 +733,12 @@ export async function admitsDone(hub: MeetingHub, code: string, raw: unknown, no
 // ---------------------------------------------------------------- presenting
 
 /** Router tools that wait for the capture to say how it went (and what is on screen). */
-type Outcome = { ok: boolean; why?: string; view?: PageView }
+type Outcome = { ok: boolean; why?: string; shown?: Shown; file?: string; presenter?: string; how?: 'video' | 'tab' }
+type Waited = 'present' | 'screen'
 const waiters = new Map<string, (o: Outcome) => void>()
 
 /** Resolves with the capture's report on request `kind:id` of meeting `code`, or undefined after `ms`. */
-export function waitForCapture(code: string, kind: 'present' | 'page', id: number, ms: number): Promise<Outcome | undefined> {
+export function waitForCapture(code: string, kind: Waited, id: number, ms: number): Promise<Outcome | undefined> {
   const k = `${code}:${kind}:${id}`
   return new Promise(resolve => {
     const t = setTimeout(() => { waiters.delete(k); resolve(undefined) }, ms)
@@ -745,90 +746,100 @@ export function waitForCapture(code: string, kind: 'present' | 'page', id: numbe
   })
 }
 
-function settle(code: string, kind: 'present' | 'page', id: number, o: Outcome): void {
+function settle(code: string, kind: Waited, id: number, o: Outcome): void {
   waiters.get(`${code}:${kind}:${id}`)?.(o)
 }
 
-function pageView(raw: unknown): PageView | undefined {
+function shownOf(raw: unknown): Shown | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const v = raw as Record<string, unknown>
-  const strs = (x: unknown, n: number) => (Array.isArray(x) ? x.filter((y): y is string => typeof y === 'string').map(y => y.slice(0, 80)).slice(0, n) : [])
-  return {
-    url: typeof v.url === 'string' ? v.url.slice(0, 500) : '',
-    title: typeof v.title === 'string' ? v.title.slice(0, 200) : '',
-    scrolled: typeof v.scrolled === 'number' ? v.scrolled : 0,
-    text: typeof v.text === 'string' ? v.text.slice(0, 3000) : '',
-    clickable: strs(v.clickable, 40),
-    fields: strs(v.fields, 10),
-  }
+  return { title: typeof v.title === 'string' ? v.title.slice(0, 200) : '', url: typeof v.url === 'string' ? v.url.slice(0, 500) : '' }
 }
 
-/** What a router reads of the screen it presents. */
-export function viewText(v: PageView | undefined): string {
-  if (!v) return "(the capture didn't say what the page shows)"
-  return [
-    `On screen: ${v.title || '(no title)'} — ${v.url}, scrolled ${v.scrolled}% down.`,
-    v.text ? `Text in view:\n${v.text}` : 'No text in view.',
-    v.clickable.length ? `Clickable in view: ${v.clickable.map(c => `"${c}"`).join(', ')}` : '',
-    v.fields.length ? `Fields in view: ${v.fields.map(c => `"${c}"`).join(', ')}` : '',
-  ].filter(Boolean).join('\n')
-}
-
-/** Do something on the presented page (meeting_page): the capture does it. Call on the chain. */
-export function actOnPage(hub: MeetingHub, threadId: string, act: PageAct, now = Date.now()): { m: MeetingRow; req: PageActRequest } {
+/** Look at what someone presents in the meeting (meeting_screen): the capture saves a frame. Call on the chain. */
+export function lookAtScreen(hub: MeetingHub, threadId: string, now = Date.now()): { m: MeetingRow; req: ScreenRequest } {
   const m = liveMeetingOf(hub, threadId)
   if (!m) throw new MeetingError('this thread is in no live meeting', 404)
-  if (!m.present?.url || m.present.stopped || m.present.failed) throw new MeetingError('nothing is being presented: present a page first (meeting_present)', 409)
-  const n = [act.scroll, act.find, act.click, act.type, act.back].filter(x => x !== undefined && x !== false).length
-  if (n !== 1) throw new MeetingError('do one thing at a time: scroll, find, click, type or back', 400)
-  const acts = m.pageActs ?? []
-  const req: PageActRequest = { id: (acts.at(-1)?.id ?? 0) + 1, act, at: now }
-  save(hub, { ...m, pageActs: [...acts, req].slice(-CHAT_KEEP) })
+  if (!m.capture) throw new MeetingError("this meeting's captions come from another source, which can't see the screen", 409)
+  const list = m.screens ?? []
+  const req: ScreenRequest = { id: (list.at(-1)?.id ?? 0) + 1, at: now }
+  save(hub, { ...m, screens: [...list, req].slice(-CHAT_KEEP) })
   return { m, req }
 }
 
-export function pendingPageActs(hub: Pick<MeetingHub, 'store'>, code: string): PageActRequest[] {
-  return (getMeeting(hub, code)?.pageActs ?? []).filter(a => a.doneAt === undefined)
+export function pendingScreens(hub: Pick<MeetingHub, 'store'>, code: string, now = Date.now()): ScreenRequest[] {
+  // An old look nobody waits for any more isn't worth taking.
+  return (getMeeting(hub, code)?.screens ?? []).filter(x => x.doneAt === undefined && now - x.at < 60_000)
 }
 
-/** The capture did it (or not), with what the page shows now. Call on the chain. */
-export function pageActDone(hub: MeetingHub, code: string, raw: unknown, now = Date.now()): MeetingRow {
+/** The capture's frame (base64 JPEG), saved next to the transcript. Call on the chain. */
+export function screenDone(hub: MeetingHub, code: string, raw: unknown, now = Date.now()): MeetingRow {
   const m = getMeeting(hub, code)
   if (!m) throw new MeetingError(`meeting ${code} was never joined`, 404)
-  const b = (raw && typeof raw === 'object' ? raw : {}) as { id?: unknown; ok?: unknown; why?: unknown; view?: unknown }
-  const a = (m.pageActs ?? []).find(x => x.id === b.id)
-  if (!a || a.doneAt !== undefined) return m
-  const why = b.ok === true ? undefined : typeof b.why === 'string' ? b.why.slice(0, 200) : 'not done'
-  const r = { ...m, pageActs: (m.pageActs ?? []).map(x => (x === a ? { ...x, doneAt: now, ...(why ? { failed: why } : {}) } : x)) }
+  const b = (raw && typeof raw === 'object' ? raw : {}) as { id?: unknown; ok?: unknown; why?: unknown; data?: unknown; presenter?: unknown; how?: unknown }
+  const x = (m.screens ?? []).find(y => y.id === b.id)
+  if (!x || x.doneAt !== undefined) return m
+  const presenter = typeof b.presenter === 'string' && b.presenter.trim() ? safeName(b.presenter.trim().slice(0, 60)) ?? b.presenter.trim().slice(0, 60) : undefined
+  const how = b.how === 'video' ? 'video' : 'tab'
+  let done: ScreenRequest
+  if (b.ok === true && typeof b.data === 'string' && b.data) {
+    const dir = join(dirname(m.file), 'screens')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, `${m.code}-${x.id}.jpg`)
+    writeFileSync(file, Buffer.from(b.data, 'base64'))
+    done = { ...x, doneAt: now, file, how, ...(presenter ? { presenter } : {}) }
+  } else {
+    done = { ...x, doneAt: now, failed: typeof b.why === 'string' ? b.why.slice(0, 200) : 'no picture' }
+  }
+  const r = { ...m, screens: (m.screens ?? []).map(y => (y === x ? done : y)) }
   save(hub, r)
-  settle(code, 'page', a.id, { ok: !why, why, view: pageView(b.view) })
+  settle(code, 'screen', x.id, done.file ? { ok: true, file: done.file, how, ...(presenter ? { presenter } : {}) } : { ok: false, why: done.failed })
   return r
 }
 
-/** What a router may present: a web page, or a file on this machine (absolute path). */
-export function presentTarget(raw: string): string {
-  const t = raw.trim()
-  if (/^https?:\/\//i.test(t)) {
-    try {
-      return new URL(t).href
-    } catch {
-      throw new MeetingError(`not a URL: ${t.slice(0, 80)}`, 400)
-    }
-  }
-  const path = t.startsWith('file://') ? decodeURIComponent(new URL(t).pathname) : expandHome(t)
-  if (!isAbsolute(path)) throw new MeetingError('give a web address (http/https) or an absolute file path', 400)
-  if (!existsSync(path) || !statSync(path).isFile()) throw new MeetingError(`no such file: ${path}`, 400)
-  return pathToFileURL(path).href
+/** What the session is told of a look at the screen. */
+export function screenText(m: Pick<MeetingRow, 'code'>, o: Outcome): string {
+  if (!o.ok || !o.file) return `couldn't see meeting ${m.code}'s screen: ${o.why ?? 'unknown'}`
+  return o.how === 'video'
+    ? `What ${o.presenter ?? 'someone'} presents in meeting ${m.code}: ${o.file}. Read that image to see it.`
+    : `Nobody's presentation could be read, so this is meeting ${m.code} as the capture browser sees it${o.presenter ? ` (Meet says ${o.presenter} presents)` : ''}: ${o.file}. Read that image to see it.`
 }
 
-/** Present a page in the meeting (target), or stop (null): the capture does it. Call on the chain. */
-export function presentInMeeting(hub: MeetingHub, threadId: string, target: string | null, now = Date.now()): { m: MeetingRow; req: PresentRequest } {
+/** How the hub learns ego lite's share marker (tests replace it). Cached for a few seconds. */
+export const shareProbe = { marker: (): string | null => egoShareMarker() }
+let markerSeen: { at: number; marker: string | null } | undefined
+function shareMarker(now = Date.now()): string | null {
+  if (!markerSeen || now - markerSeen.at > 5000) markerSeen = { at: now, marker: shareProbe.marker() }
+  return markerSeen.marker
+}
+export function forgetShareMarker(): void {
+  markerSeen = undefined
+}
+
+/**
+ * One meeting starts a share at a time: the capture marks the tab's title, and ego shares
+ * whichever tab has the marker, so two at once could swap tabs. Held for seconds.
+ */
+let shareLock: { code: string; until: number } | undefined
+export function takeShareLock(code: string, release: boolean, now = Date.now()): boolean {
+  if (release) {
+    if (shareLock?.code === code) shareLock = undefined
+    return true
+  }
+  if (shareLock && shareLock.code !== code && shareLock.until > now) return false
+  shareLock = { code, until: now + 20_000 }
+  return true
+}
+
+/** Share a browser space of the session's in the meeting, or stop (null): the capture does it. Call on the chain. */
+export function presentInMeeting(hub: MeetingHub, threadId: string, space: number | null, now = Date.now()): { m: MeetingRow; req: PresentRequest } {
   const m = liveMeetingOf(hub, threadId)
   if (!m) throw new MeetingError('this thread is in no live meeting', 404)
   if (!m.capture) throw new MeetingError("this meeting's captions come from another source, which can't present: share the screen from Meet yourself", 409)
-  const url = target === null ? null : presentTarget(target)
-  if (url === null && !m.present?.url) throw new MeetingError('nothing is being presented', 400)
-  const req: PresentRequest = { id: (m.present?.id ?? 0) + 1, url, at: now }
+  if (space !== null && !(Number.isInteger(space) && space > 0)) throw new MeetingError('space: the taskSpaceId of your ego-browser space (a whole number)', 400)
+  if (space === null && !m.present?.space) throw new MeetingError('nothing is being shared', 400)
+  if (space !== null && !shareMarker(now)) throw new MeetingError("ego lite wasn't started with tab sharing on, so it can't share a tab without a person clicking: ask the hub's owner to run `mmhub ego restart` while no meeting is live. Until then, send links in the meeting's chat.", 409)
+  const req: PresentRequest = { id: (m.present?.id ?? 0) + 1, space, at: now }
   save(hub, { ...m, present: req })
   return { m, req }
 }
@@ -837,17 +848,17 @@ export function presentInMeeting(hub: MeetingHub, threadId: string, target: stri
 export async function presentDone(hub: MeetingHub, code: string, raw: unknown, now = Date.now()): Promise<MeetingRow> {
   const m = getMeeting(hub, code)
   if (!m) throw new MeetingError(`meeting ${code} was never joined`, 404)
-  const b = (raw && typeof raw === 'object' ? raw : {}) as { id?: unknown; ok?: unknown; why?: unknown; stopped?: unknown; view?: unknown }
+  const b = (raw && typeof raw === 'object' ? raw : {}) as { id?: unknown; ok?: unknown; why?: unknown; stopped?: unknown; shown?: unknown }
   const p = m.present
   if (!p || b.id !== p.id || p.doneAt !== undefined && !b.stopped) return m
   const why = typeof b.why === 'string' ? b.why.slice(0, 200) : 'unknown'
   // The router waits for this (meeting_present), unless it already gave up waiting.
   const waited = waiters.has(`${code}:present:${p.id}`) && !b.stopped
-  settle(code, 'present', p.id, { ok: b.ok === true, ...(b.ok === true ? {} : { why }), view: pageView(b.view) })
-  const r: MeetingRow = { ...m, present: b.ok === true ? { ...p, doneAt: now } : b.stopped ? { ...p, url: null, stopped: true, doneAt: p.doneAt ?? now } : { ...p, failed: why, doneAt: now } }
+  settle(code, 'present', p.id, { ok: b.ok === true, ...(b.ok === true ? {} : { why }), shown: shownOf(b.shown) })
+  const r: MeetingRow = { ...m, present: b.ok === true ? { ...p, doneAt: now } : b.stopped ? { ...p, space: null, stopped: true, doneAt: p.doneAt ?? now } : { ...p, failed: why, doneAt: now } }
   save(hub, r)
   if (b.ok !== true && !waited) {
-    const what = b.stopped ? `stopped presenting ${p.url}: ${why}` : `couldn't ${p.url ? `present ${p.url}` : 'stop presenting'}: ${why}`
+    const what = b.stopped ? `stopped sharing browser space ${p.space}: ${why}` : `couldn't ${p.space ? `share browser space ${p.space}` : 'stop sharing'}: ${why}`
     await tellRouter(hub, r, 'meeting_present_done', `[Meeting ${m.code}: the capture browser ${what}. Not a person. Say so in the meeting's chat (meeting_chat) if it matters, not in this thread.]`, now)
   }
   return r
@@ -862,7 +873,10 @@ export function meetingSessionNote(hub: Pick<MeetingHub, 'store' | 'permalink'>,
   return [
     `## You are the session of meeting ${m.code}`,
     `You are not this thread's own session: you are the session of Google Meet meeting ${m.code} (${m.url}), joined from Mattermost thread ${hub.permalink(m.threadId)}, which has its own session for its messages.`,
-    `The hub's capture browser is in the call. It sends you what people there say or write in the chat that is meant for you (kind="meeting"), and news of the meeting (the lobby, presenting). The people in the meeting are the people you work for: do what they ask yourself, with all your tools (files, commands, the browser, other workspaces, …), and answer them only in the meeting's chat with meeting_chat. Show things with meeting_present and work the page with meeting_page.`,
+    `The hub's capture browser is in the call. It sends you what people there say or write in the chat that is meant for you (kind="meeting"), and news of the meeting (the lobby, presenting). The people in the meeting are the people you work for: do what they ask yourself, with all your tools (files, commands, the browser, other workspaces, …), and answer them only in the meeting's chat with meeting_chat.`,
+    `Sharing your screen: open what to show in your own browser (ego-browser), as you always would, then share it with meeting_present(space=<its taskSpaceId>). Meet shares that space's active tab for real (smooth video, no sound), and everything you do in that tab shows: scrolling, clicking, typing, going to other pages. It stays on that one tab: to show another tab, call meeting_present again. Keep the tab and space open while sharing: finish() it only after meeting_present(stop: true).`,
+    `Everyone in the call sees the tab you share. Before anything sensitive would show in it — passwords, keys or tokens, one-time codes, private messages or email, personal data (addresses, ID or phone numbers), payment or bank details, account or admin settings, anything someone asked to keep private — pause the share first (meeting_present(stop: true)), or do that step in another tab: the share stays on its one tab, so other tabs aren't seen. Share again once the screen is clean. Never type a secret into the shared tab. If someone asks to see something sensitive, ask in the chat whether everyone in the call may see it before you show it.`,
+    `When someone asks about what they are showing on their own screen (\"what do you see?\", \"apa ini?\", \"cek layar saya\"), look with meeting_screen and read the image it returns before you answer.`,
     `Don't post in the thread while the meeting runs, unless someone asks to have something posted there. When the meeting ends (kind="meeting_ended"), post its summary in the thread with reply: that is what the thread gets from you.`,
     `The whole transcript is ${m.file} (status now: ${m.status}).`,
   ].join('\n')
@@ -922,6 +936,10 @@ export async function meetingRoutes(hub: MeetingHub, req: Request, url: URL, fet
       const m = getMeeting(hub, code)
       return m ? reply(200, view(m)) : reply(404, { error: `meeting ${code} was never joined` })
     }
+    if (parts[3] === 'screen' && req.method === 'GET') {
+      if (!getMeeting(hub, code)) return reply(404, { error: `meeting ${code} was never joined` })
+      return reply(200, { requests: pendingScreens(hub, code).map(x => ({ id: x.id })) })
+    }
     if (parts[3] === 'admit' && req.method === 'GET') {
       if (!getMeeting(hub, code)) return reply(404, { error: `meeting ${code} was never joined` })
       return reply(200, { requests: pendingAdmits(hub, code).map(a => ({ id: a.id, name: a.name ?? '' })) })
@@ -929,11 +947,7 @@ export async function meetingRoutes(hub: MeetingHub, req: Request, url: URL, fet
     if (parts[3] === 'present' && req.method === 'GET') {
       const m = getMeeting(hub, code)
       if (!m) return reply(404, { error: `meeting ${code} was never joined` })
-      return reply(200, { id: m.present?.id ?? 0, url: m.present?.stopped ? null : m.present?.url ?? null })
-    }
-    if (parts[3] === 'page' && req.method === 'GET') {
-      if (!getMeeting(hub, code)) return reply(404, { error: `meeting ${code} was never joined` })
-      return reply(200, { requests: pendingPageActs(hub, code).map(a => ({ id: a.id, act: a.act })) })
+      return reply(200, { id: m.present?.id ?? 0, space: m.present?.stopped ? null : m.present?.space ?? null, marker: shareMarker() })
     }
     if (parts[3] === 'chat' && req.method === 'GET') {
       if (!getMeeting(hub, code)) return reply(404, { error: `meeting ${code} was never joined` })
@@ -941,7 +955,8 @@ export async function meetingRoutes(hub: MeetingHub, req: Request, url: URL, fet
     }
     if (req.method !== 'POST') return reply(405, { error: 'POST' })
     const text = await req.text()
-    if (text.length > 512 * 1024) return reply(413, { error: 'at most 512 KB' })
+    const max = parts[3] === 'screen' ? 8 * 1024 * 1024 : 512 * 1024 // a screen is a picture
+    if (text.length > max) return reply(413, { error: `at most ${max / 1024} KB` })
     let body: unknown = {}
     try {
       body = text.trim() ? JSON.parse(text) : {}
@@ -960,9 +975,13 @@ export async function meetingRoutes(hub: MeetingHub, req: Request, url: URL, fet
       const m = await hub.enqueue(() => admitsDone(hub, code, body))
       return reply(200, { pending: pendingAdmits(hub, m.code).length })
     }
-    if (parts[3] === 'page') {
-      const m = await hub.enqueue(() => pageActDone(hub, code, body))
-      return reply(200, { pending: pendingPageActs(hub, m.code).length })
+    if (parts[3] === 'screen') {
+      const m = await hub.enqueue(() => screenDone(hub, code, body))
+      return reply(200, { pending: pendingScreens(hub, m.code).length })
+    }
+    if (parts[3] === 'sharelock') {
+      if (!getMeeting(hub, code)) return reply(404, { error: `meeting ${code} was never joined` })
+      return reply(200, { ok: takeShareLock(code, (body as { release?: unknown }).release === true) })
     }
     if (parts[3] === 'present') {
       const m = await hub.enqueue(() => presentDone(hub, code, body))

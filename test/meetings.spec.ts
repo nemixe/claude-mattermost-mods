@@ -1,13 +1,13 @@
 // Live meetings joined from hub threads: every caption saved to the transcript, only
 // the lines the judge passes handed to the router, and a summary job when it ends.
 
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { DEFAULT_CONFIG, type HubConfig } from '../src/hub/config'
 import {
-  addLines, admitToMeeting, beginCapture, calledBy, captureStatus, CHAT_MAX, checkSummaries, endMeeting, sayInMeeting, formatLine, getMeeting, joinMeeting, lastLines, meetCode, MeetingError, meetingNote, meetingRoutes, presentInMeeting, sweepMeetings, viewText, waitForCapture, actOnPage, type MeetingHub,
+  addLines, admitToMeeting, beginCapture, calledBy, captureStatus, CHAT_MAX, checkSummaries, endMeeting, sayInMeeting, formatLine, getMeeting, joinMeeting, lastLines, meetCode, MeetingError, meetingNote, meetingRoutes, presentInMeeting, sweepMeetings, shareProbe, forgetShareMarker, takeShareLock, lookAtScreen, screenText, waitForCapture, type MeetingHub,
 } from '../src/hub/meetings'
 import type { ThreadRow } from '../src/hub/store'
 import type { Workspace } from '../src/hub/workspaces'
@@ -440,38 +440,110 @@ describe("the meeting's chat, read back", () => {
   })
 })
 
-describe('presenting in the meeting', () => {
-  test('a page or a file is queued for the capture; failures and stops reach the router', async () => {
+describe('looking at what someone presents', () => {
+  test('the capture saves a frame next to the transcript, and the session gets its path', async () => {
+    const { hub, thread } = fakeHub()
+    const t0 = Date.parse('2026-12-11T09:00:00')
+    const m = joinMeeting(hub, { url: 'abc-defg-hij', thread }, t0)
+    expect(() => lookAtScreen(hub, 'T1', t0)).toThrow("can't see the screen")
+    hub.store.set(`meeting:${m.code}`, JSON.stringify({ ...getMeeting(hub, m.code)!, capture: { starts: 1, startedAt: t0, state: 'captions_on', at: t0 } }))
+    const go = (path: string, init?: RequestInit) => meetingRoutes(hub, new Request(`http://127.0.0.1:8789${path}`, init), new URL(`http://x${path}`), laya().f)
+    const post = (body: unknown) => go('/v1/meetings/abc-defg-hij/screen', { method: 'POST', body: JSON.stringify(body) })
+
+    const { req } = lookAtScreen(hub, 'T1', Date.now())
+    expect(await (await go('/v1/meetings/abc-defg-hij/screen'))!.json()).toEqual({ requests: [{ id: 1 }] })
+    const waited = waitForCapture(m.code, 'screen', req.id, 5000)
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+    await post({ id: 1, ok: true, how: 'video', presenter: 'Ami', data: jpeg.toString('base64') })
+    const o = (await waited)!
+    expect(o).toMatchObject({ ok: true, how: 'video', presenter: 'Ami' })
+    expect(o.file).toBe(join(dirname(m.file), 'screens', `${m.code}-1.jpg`))
+    expect(readFileSync(o.file!)).toEqual(jpeg)
+    expect(screenText(m, o)).toBe(`What Ami presents in meeting ${m.code}: ${o.file}. Read that image to see it.`)
+    expect(await (await go('/v1/meetings/abc-defg-hij/screen'))!.json()).toEqual({ requests: [] })
+
+    // Nobody presents: the meeting view; and a failure goes to the session.
+    lookAtScreen(hub, 'T1', Date.now())
+    const w2 = waitForCapture(m.code, 'screen', 2, 5000)
+    await post({ id: 2, ok: true, how: 'tab', data: jpeg.toString('base64') })
+    expect(screenText(m, (await w2)!)).toContain('Nobody\'s presentation could be read')
+    lookAtScreen(hub, 'T1', Date.now())
+    const w3 = waitForCapture(m.code, 'screen', 3, 5000)
+    await post({ id: 3, ok: false, why: 'the capture tab was closed' })
+    expect(screenText(m, (await w3)!)).toBe(`couldn't see meeting ${m.code}'s screen: the capture tab was closed`)
+    // A look nobody took within a minute is dropped.
+    lookAtScreen(hub, 'T1', Date.now() - 61_000)
+    expect(await (await go('/v1/meetings/abc-defg-hij/screen'))!.json()).toEqual({ requests: [] })
+  })
+})
+
+describe("sharing the session's browser in the meeting", () => {
+  afterEach(() => {
+    shareProbe.marker = () => 'mmhub-share'
+    forgetShareMarker()
+  })
+
+  test('without ego lite started for tab sharing, nothing is shared', () => {
+    const { hub, thread } = fakeHub()
+    const t0 = Date.parse('2026-12-11T09:00:00')
+    const m = joinMeeting(hub, { url: 'abc-defg-hij', thread }, t0)
+    hub.store.set(`meeting:${m.code}`, JSON.stringify({ ...getMeeting(hub, m.code)!, capture: { starts: 1, startedAt: t0, state: 'captions_on', at: t0 } }))
+    forgetShareMarker()
+    shareProbe.marker = () => null
+    expect(() => presentInMeeting(hub, 'T1', 7, t0)).toThrow('mmhub ego restart')
+  })
+
+  test('one meeting at a time starts a share', () => {
+    const t0 = Date.parse('2026-12-11T09:00:00')
+    expect(takeShareLock('aaa-bbbb-ccc', false, t0)).toBe(true)
+    expect(takeShareLock('ddd-eeee-fff', false, t0 + 1000)).toBe(false)
+    expect(takeShareLock('aaa-bbbb-ccc', false, t0 + 1000)).toBe(true) // its own again
+    expect(takeShareLock('ddd-eeee-fff', true, t0 + 2000)).toBe(true) // not its lock: nothing changes
+    expect(takeShareLock('ddd-eeee-fff', false, t0 + 2000)).toBe(false)
+    expect(takeShareLock('ddd-eeee-fff', false, t0 + 22_000)).toBe(true) // a stuck holder expires
+    takeShareLock('ddd-eeee-fff', true)
+    expect(takeShareLock('aaa-bbbb-ccc', false, t0 + 23_000)).toBe(true)
+    takeShareLock('aaa-bbbb-ccc', true)
+  })
+
+  test('a browser space is queued for the capture; failures and stops reach the session', async () => {
+    forgetShareMarker()
+    shareProbe.marker = () => 'mmhub-share'
     const { hub, thread, delivered } = fakeHub()
     const t0 = Date.parse('2026-12-11T09:00:00')
     const m = joinMeeting(hub, { url: 'abc-defg-hij', thread }, t0)
-    expect(() => presentInMeeting(hub, 'T1', 'https://example.com')).toThrow("can't present")
+    expect(() => presentInMeeting(hub, 'T1', 7)).toThrow("can't present")
     hub.store.set(`meeting:${m.code}`, JSON.stringify({ ...getMeeting(hub, m.code)!, capture: { starts: 1, startedAt: t0, state: 'captions_on', at: t0 } }))
     const go = (path: string, init?: RequestInit) => meetingRoutes(hub, new Request(`http://127.0.0.1:8789${path}`, init), new URL(`http://x${path}`), laya().f)
     const post = (body: unknown) => go('/v1/meetings/abc-defg-hij/present', { method: 'POST', body: JSON.stringify(body) })
 
-    expect(await (await go('/v1/meetings/abc-defg-hij/present'))!.json()).toEqual({ id: 0, url: null })
-    expect(() => presentInMeeting(hub, 'T1', null)).toThrow('nothing is being presented')
-    expect(() => presentInMeeting(hub, 'T1', 'notes.html')).toThrow('absolute file path')
-    expect(() => presentInMeeting(hub, 'T1', '/no/such/file.html')).toThrow('no such file')
-    presentInMeeting(hub, 'T1', 'https://example.com/a b', t0 + 1000)
-    expect(await (await go('/v1/meetings/abc-defg-hij/present'))!.json()).toEqual({ id: 1, url: 'https://example.com/a%20b' })
-    await post({ id: 1, ok: true })
+    expect(await (await go('/v1/meetings/abc-defg-hij/present'))!.json()).toEqual({ id: 0, space: null, marker: 'mmhub-share' })
+    expect(() => presentInMeeting(hub, 'T1', null)).toThrow('nothing is being shared')
+    expect(() => presentInMeeting(hub, 'T1', 1.5)).toThrow('taskSpaceId')
+    expect(() => presentInMeeting(hub, 'T1', 0)).toThrow('taskSpaceId')
+
+    // The session waits for the capture: it hears what tab people see, and a failure goes to the tool.
+    const p = presentInMeeting(hub, 'T1', 7, t0 + 1000).req
+    expect(await (await go('/v1/meetings/abc-defg-hij/present'))!.json()).toEqual({ id: 1, space: 7, marker: 'mmhub-share' })
+    const shown = { title: 'Perkenalan Claude Code', url: 'https://docs.google.com/presentation/d/x/edit' }
+    const waited = waitForCapture(m.code, 'present', p.id, 5000)
+    await post({ id: p.id, ok: true, shown })
+    expect(await waited).toEqual({ ok: true, shown })
     expect(delivered.filter(d => d.meta.kind === 'meeting_present_done')).toHaveLength(0)
+    expect(await waitForCapture(m.code, 'present', 99, 10)).toBeUndefined()
 
-    const file = join(dirname(m.file), 'slides.html')
-    writeFileSync(file, '<h1>Roadmap</h1>')
-    expect(presentInMeeting(hub, 'T1', file, t0 + 2000).req.url).toBe(`file://${file}`)
-    await post({ id: 2, ok: false, why: "Meet didn't start presenting" })
+    // Nobody waits: a failure is a notice.
+    presentInMeeting(hub, 'T1', 9, t0 + 2000)
+    await post({ id: 2, ok: false, why: 'there is no browser space 9' })
     expect(delivered.at(-1)).toMatchObject({ meta: { kind: 'meeting_present_done' } })
-    expect(delivered.at(-1)!.content).toContain("couldn't present file://")
+    expect(delivered.at(-1)!.content).toContain("couldn't share browser space 9: there is no browser space 9")
 
-    presentInMeeting(hub, 'T1', 'https://example.com', t0 + 3000)
+    presentInMeeting(hub, 'T1', 7, t0 + 3000)
     await post({ id: 3, ok: true })
-    await post({ id: 3, ok: false, stopped: true, why: 'the presentation was stopped in Meet' })
-    expect(delivered.at(-1)!.content).toContain('stopped presenting https://example.com/')
-    expect(await (await go('/v1/meetings/abc-defg-hij/present'))!.json()).toEqual({ id: 3, url: null })
-    expect(() => presentInMeeting(hub, 'T1', null)).toThrow('nothing is being presented')
+    await post({ id: 3, ok: false, stopped: true, why: 'browser space 7 was closed (finish() ends sharing)' })
+    expect(delivered.at(-1)!.content).toContain('stopped sharing browser space 7: browser space 7 was closed')
+    expect(await (await go('/v1/meetings/abc-defg-hij/present'))!.json()).toEqual({ id: 3, space: null, marker: 'mmhub-share' })
+    expect(() => presentInMeeting(hub, 'T1', null)).toThrow('nothing is being shared')
   })
 })
 
@@ -490,38 +562,3 @@ test("the judge sees the assistant's own chat lines as the assistant's", async (
   expect(bodies[0]).not.toContain('hubbot (chat)')
 })
 
-describe('working the presented page', () => {
-  test('one act at a time; the router waits and reads what the screen shows', async () => {
-    const { hub, thread, delivered } = fakeHub()
-    const t0 = Date.parse('2026-12-11T09:00:00')
-    const m = joinMeeting(hub, { url: 'abc-defg-hij', thread }, t0)
-    hub.store.set(`meeting:${m.code}`, JSON.stringify({ ...getMeeting(hub, m.code)!, capture: { starts: 1, startedAt: t0, state: 'captions_on', at: t0 } }))
-    const go = (path: string, init?: RequestInit) => meetingRoutes(hub, new Request(`http://127.0.0.1:8789${path}`, init), new URL(`http://x${path}`), laya().f)
-    const post = (path: string, body: unknown) => go(path, { method: 'POST', body: JSON.stringify(body) })
-    expect(() => actOnPage(hub, 'T1', { scroll: 'down' })).toThrow('present a page first')
-
-    // meeting_present waits for the capture; a failure then goes to the tool, not a notice.
-    const p = presentInMeeting(hub, 'T1', 'https://nemixe.com/blog/', t0).req
-    const view = { url: 'https://nemixe.com/blog/', title: 'Blog', scrolled: 0, text: '# Blog\nOn-device model', clickable: ['On-device model', 'Next'], fields: ['Search'] }
-    const waited = waitForCapture(m.code, 'present', p.id, 5000)
-    await post('/v1/meetings/abc-defg-hij/present', { id: p.id, ok: true, view })
-    expect(await waited).toEqual({ ok: true, view })
-    expect(viewText(view)).toBe('On screen: Blog — https://nemixe.com/blog/, scrolled 0% down.\nText in view:\n# Blog\nOn-device model\nClickable in view: "On-device model", "Next"\nFields in view: "Search"')
-
-    expect(() => actOnPage(hub, 'T1', { scroll: 'down', click: 'Next' })).toThrow('one thing at a time')
-    const a = actOnPage(hub, 'T1', { click: 'On-device model' }, t0 + 1000).req
-    expect(await (await go('/v1/meetings/abc-defg-hij/page'))!.json()).toEqual({ requests: [{ id: 1, act: { click: 'On-device model' } }] })
-    const w = waitForCapture(m.code, 'page', a.id, 5000)
-    await post('/v1/meetings/abc-defg-hij/page', { id: a.id, ok: false, why: 'nothing to click called "On-device model" on this page', view })
-    expect(await w).toMatchObject({ ok: false, why: 'nothing to click called "On-device model" on this page' })
-    expect(await (await go('/v1/meetings/abc-defg-hij/page'))!.json()).toEqual({ requests: [] })
-    // Nobody waits: it times out quietly.
-    expect(await waitForCapture(m.code, 'page', 99, 10)).toBeUndefined()
-
-    const q = presentInMeeting(hub, 'T1', 'https://example.com', t0 + 2000).req
-    const w2 = waitForCapture(m.code, 'present', q.id, 5000)
-    await post('/v1/meetings/abc-defg-hij/present', { id: q.id, ok: false, why: "Meet didn't start presenting" })
-    expect(await w2).toMatchObject({ ok: false, why: "Meet didn't start presenting" })
-    expect(delivered.filter(d => d.meta.kind === 'meeting_present_done')).toHaveLength(0)
-  })
-})

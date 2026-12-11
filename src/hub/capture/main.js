@@ -210,114 +210,6 @@ const READ_CHAT = () => {
   return out
 }
 
-// Presenting: Meet asks for a screen (getDisplayMedia); it gets a canvas the capture
-// draws the presented page on, from screenshots of a tab in another task space.
-const PRESENT_SETUP = () => {
-  if (window.__mmhubPresent) return
-  const c = document.createElement('canvas')
-  c.width = 1280
-  c.height = 720
-  const g = c.getContext('2d')
-  g.fillStyle = '#000'
-  g.fillRect(0, 0, c.width, c.height)
-  window.__mmhubPresent = { c, g }
-  navigator.mediaDevices.getDisplayMedia = async () => {
-    const s = c.captureStream(10)
-    const t = s.getVideoTracks()[0]
-    const settings = t.getSettings.bind(t)
-    // Meet won't present a track that doesn't look like a screen.
-    t.getSettings = () => ({ ...settings(), displaySurface: 'browser', logicalSurface: true, cursor: 'never', width: c.width, height: c.height })
-    Object.defineProperty(t, 'label', { value: 'mmhub presentation' })
-    const apply = t.applyConstraints.bind(t)
-    t.applyConstraints = async x => { try { await apply(x) } catch {} }
-    return s
-  }
-}
-const DRAW = async b64 => {
-  const p = window.__mmhubPresent
-  if (!p) return false
-  const bin = atob(b64)
-  const u = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i)
-  const img = await createImageBitmap(new Blob([u], { type: 'image/jpeg' }))
-  const k = Math.min(p.c.width / img.width, p.c.height / img.height)
-  const w = img.width * k, h = img.height * k
-  p.g.fillStyle = '#000'
-  p.g.fillRect(0, 0, p.c.width, p.c.height)
-  p.g.drawImage(img, (p.c.width - w) / 2, (p.c.height - h) / 2, w, h)
-  img.close()
-  return true
-}
-
-// What the presented page shows now: its address, title, where it is scrolled to, the
-// text in view, and what in view can be clicked. The router reads it to present like a
-// person would.
-const VIEW = () => {
-  const vh = innerHeight, vw = innerWidth
-  const inView = el => { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw && r.width > 0 && r.height > 0 }
-  const clean = t => (t || '').replace(/\s+/g, ' ').trim()
-  const blocks = 'h1,h2,h3,h4,p,li,pre,blockquote,figcaption,td,th,dt,dd,label,summary'
-  const parts = []
-  for (const el of document.querySelectorAll(blocks)) {
-    if (!inView(el) || el.parentElement && el.parentElement.closest(blocks)) continue
-    const t = clean(el.innerText)
-    if (t) parts.push(/^H\d$/.test(el.tagName) ? `# ${t}` : t)
-  }
-  let text = parts.join('\n')
-  if (!text) text = clean(document.body ? document.body.innerText : '')
-  const clickable = []
-  for (const el of document.querySelectorAll('a[href], button, [role="button"], [role="link"], input[type="submit"], summary')) {
-    if (!inView(el)) continue
-    const t = clean(el.innerText || el.getAttribute('aria-label') || el.value || '').slice(0, 60)
-    if (t && !clickable.includes(t)) clickable.push(t)
-    if (clickable.length >= 40) break
-  }
-  const fields = [...document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]), textarea')].filter(inView)
-    .map(i => clean(i.getAttribute('aria-label') || i.placeholder || i.name || '')).filter(Boolean).slice(0, 10)
-  const max = Math.max(1, document.documentElement.scrollHeight - vh)
-  return { url: location.href, title: document.title, scrolled: Math.round(100 * Math.min(1, scrollY / max)), text: text.slice(0, 2500), clickable, fields }
-}
-
-// Do one thing on the presented page, as a person presenting would.
-const ACT = a => {
-  const clean = t => (t || '').replace(/\s+/g, ' ').trim().toLowerCase()
-  const inView = el => { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight && r.width > 0 && r.height > 0 }
-  const find = (sel, want) => {
-    const w = clean(want)
-    const all = [...document.querySelectorAll(sel)].filter(el => el.getClientRects().length)
-    const name = el => clean(el.innerText || el.getAttribute('aria-label') || el.placeholder || el.value || el.name || '')
-    const pick = all.filter(el => name(el) === w).sort((x, y) => inView(y) - inView(x))[0]
-      || all.filter(el => name(el).includes(w)).sort((x, y) => (inView(y) - inView(x)) || name(x).length - name(y).length)[0]
-    if (!pick) return false
-    document.querySelectorAll('[data-mmhub-act]').forEach(el => el.removeAttribute('data-mmhub-act'))
-    pick.scrollIntoView({ block: 'center' })
-    pick.setAttribute('data-mmhub-act', 'target')
-    return true
-  }
-  if (a.scroll === 'down') scrollBy(0, innerHeight * 0.8)
-  else if (a.scroll === 'up') scrollBy(0, -innerHeight * 0.8)
-  else if (a.scroll === 'top') scrollTo(0, 0)
-  else if (a.scroll === 'bottom') scrollTo(0, document.documentElement.scrollHeight)
-  else if (a.find) {
-    const w = clean(a.find)
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      if (clean(n.textContent).includes(w) && n.parentElement && n.parentElement.getClientRects().length) { n.parentElement.scrollIntoView({ block: 'center' }); return { ok: true } }
-    }
-    return { ok: false, why: `"${a.find}" is not on this page` }
-  } else if (a.click) {
-    if (!find('a[href], button, [role="button"], [role="link"], [role="tab"], [role="menuitem"], input[type="submit"], summary, label', a.click)) return { ok: false, why: `nothing to click called "${a.click}" on this page` }
-    return { ok: true, click: true }
-  } else if (a.type !== undefined) {
-    const ok = a.into ? find('input:not([type="hidden"]), textarea, [contenteditable="true"]', a.into)
-      : find('input:not([type="hidden"]):not([type="submit"]), textarea', '')
-    if (!ok) return { ok: false, why: a.into ? `no field called "${a.into}" on this page` : 'no field to type in on this page' }
-    return { ok: true, type: true }
-  } else if (a.back) history.back()
-  else return { ok: false, why: 'say what to do: scroll, find, click, type or back' }
-  return { ok: true }
-}
-
 // ---------------------------------------------------------------- the run
 
 const task = await taskSpace(CFG.space)
@@ -513,129 +405,172 @@ async function readChat() {
   await page.evaluate(ids => { window.__mmhubChatSeen = ids }, [...chatSeen].slice(-500)).catch(() => {})
 }
 
-// ---- presenting a page in the meeting (meeting_present)
-let showing = null       // { id, url } being presented
-let presentTask = null   // the task space the presented page is in
-let presentPage = null
+// ---- sharing a tab of the meeting session's browser (meeting_present)
+// A real tab share: ego lite runs with --auto-select-tab-capture-source-by-title=<marker>,
+// so when Meet asks for a screen, Chrome shares the tab whose title has the marker, with
+// no dialog. The capture marks the session's active tab for those few seconds (one meeting
+// at a time, by the hub's share lock), then takes the marker off. It never opens, clicks,
+// types in or closes anything in the session's browser.
+let showing = null       // { id, space } being shared
 let presentSince = 0
-let frameAt = 0
 
-async function closePresentation() {
-  if (showing && showing.url) {
-    const s = await look()
-    if (s && s.presenting && s.stopPresent) await click('stopPresent', 'stop presenting')
-  }
-  showing = null
-  await page.evaluate(() => { window.__mmhubShowing = null }).catch(() => {})
-  if (presentTask) {
-    try { await presentTask.finish({ keep: [] }) } catch (e) { log('closing the presented page:', e && e.message) }
-  }
-  presentTask = null
-  presentPage = null
+// In the shared tab: keep the marker in its title until UNMARK, whatever the page does.
+const MARK = m => {
+  if (window.__mmhubMark) return
+  const apply = () => { if (!document.title.includes(m)) document.title = `${m} ${document.title}` }
+  apply()
+  const obs = new MutationObserver(apply)
+  obs.observe(document.head || document.documentElement, { subtree: true, childList: true, characterData: true })
+  window.__mmhubMark = obs
+}
+const UNMARK = m => {
+  if (window.__mmhubMark) window.__mmhubMark.disconnect()
+  delete window.__mmhubMark
+  document.title = document.title.split(`${m} `).join('')
 }
 
-async function present(url) {
-  if (!presentTask) {
-    presentTask = await taskSpace(`mmhub present ${CFG.code}`)
-    presentPage = (await presentTask.pages())[0] ?? presentTask.page('p1')
-    await presentPage.cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false }).catch(e => log('page size:', e && e.message))
-  }
+// In the Meet tab: Meet asks Chrome for the tab's video and sound; ask for the video only,
+// so the shared tab's sound never reaches the call.
+const NO_SOUND = () => {
+  if (window.__mmhubNoSound) return
+  const md = navigator.mediaDevices
+  const ask = md.getDisplayMedia.bind(md)
+  md.getDisplayMedia = o => ask({ ...(o || {}), audio: false, systemAudio: 'exclude' })
+  window.__mmhubNoSound = true
+}
+
+async function closePresentation() {
+  const s = await look()
+  if (s && s.presenting && s.stopPresent) await click('stopPresent', 'stop presenting')
+  showing = null
+  await page.evaluate(() => { window.__mmhubShowing = null }).catch(() => {})
+}
+
+async function activeTab(space) {
+  const entry = (await listTaskSpaces()).find(x => x.id === space)
+  if (!entry) throw new Error(`there is no browser space ${space}: open the page in ego-browser first, and keep the space open (don't finish() it) while you share it`)
+  if (entry.ownership !== 'agent') throw new Error(`browser space ${space} is with the user now, not an agent's: work in a space of your own`)
+  const t = await taskSpace(space)
+  const tabs = await t.tabs()
+  const tab = tabs.find(x => x.active) ?? tabs[0]
+  if (!tab || !tab.page) throw new Error(`browser space ${space} has no open tab`)
+  return tab
+}
+
+async function shareLock(release) {
+  const r = await api('POST', `${base}/sharelock`, release ? { release: true } : {})
+  return r.status === 200 && r.j && r.j.ok === true
+}
+
+async function present(space, marker) {
+  if (!marker) throw new Error("ego lite wasn't started with tab sharing on: the hub's owner runs `mmhub ego restart` (while no meeting is live)")
+  const tab = await activeTab(space)
+  let locked = false
+  for (let i = 0; i < 40 && !(locked = await shareLock()); i++) await sleep(500)
+  if (!locked) throw new Error('another meeting kept sharing busy: try again in a moment')
   try {
-    await presentPage.goto(url, { timeout: 30000 })
-  } catch (e) {
-    throw new Error(`couldn't open ${url}: ${String((e && e.message) || e).slice(0, 120)}`)
-  }
-  let s = await look()
-  if (!s || !s.presenting) {
-    await page.evaluate(PRESENT_SETUP)
-    await frame()
+    let s = await look()
+    if (s && s.presenting && s.stopPresent) {
+      await click('stopPresent', 'stop the earlier presentation')
+      for (let i = 0; i < 10 && s && s.presenting; i++) { await sleep(500); s = await look() }
+    }
     if (!s || !s.presentBtn) throw new Error("Meet shows no present button (has the host turned presenting off?)")
-    await click('present', 'present a page in the meeting')
-    for (let i = 0; i < 8 && !(s && s.presenting); i++) {
-      await sleep(700)
+    await page.evaluate(NO_SOUND)
+    await tab.page.evaluate(MARK, marker)
+    await click('present', 'share the tab')
+    for (let i = 0; i < 16 && !(s && s.presenting); i++) {
+      await sleep(600)
       s = await look()
     }
     if (!s || !s.presenting) {
       if (s && s.notice) await click('notice', 'close the error')
       throw new Error("Meet didn't start presenting")
     }
+  } finally {
+    await tab.page.evaluate(UNMARK, marker).catch(e => log('unmark:', e && e.message))
+    await shareLock(true).catch(() => {})
   }
-  presentSince = Date.now()
-}
-
-async function frame() {
-  if (!presentPage) return
-  try {
-    const shot = await presentPage.cdp('Page.captureScreenshot', { format: 'jpeg', quality: 70 })
-    if (shot && shot.data) await page.evaluate(DRAW, shot.data)
-  } catch (e) {
-    log('frame:', e && e.message)
-  }
-}
-
-async function view() {
-  if (!presentPage) return undefined
-  await sleep(900)
-  return presentPage.evaluate(VIEW).catch(() => undefined)
-}
-
-const acted = new Set() // page requests done here: never twice
-
-async function pageActs() {
-  const r = await api('GET', `${base}/page`)
-  const reqs = (r.status === 200 && Array.isArray(r.j.requests) && r.j.requests) || []
-  for (const q of reqs) {
-    if (acted.has(q.id) || superseded) continue
-    acted.add(q.id)
-    let done
-    try {
-      if (!presentPage || !showing || !showing.url) throw new Error('nothing is being presented: present a page first')
-      const a = q.act || {}
-      const res = await presentPage.evaluate(ACT, a)
-      if (!res || !res.ok) throw new Error((res && res.why) || 'not done')
-      if (res.click) await presentPage.click('[data-mmhub-act="target"]', { label: `click ${String(a.click).slice(0, 30)}` })
-      if (res.type) {
-        await presentPage.fill('[data-mmhub-act="target"]', String(a.type), { clearFirst: true })
-        if (a.enter) await presentPage.press('[data-mmhub-act="target"]', 'Enter')
-      }
-      if (res.click || a.enter || a.back) await sleep(1500)
-      await frame()
-      done = { id: q.id, ok: true, view: await view() }
-    } catch (e) {
-      done = { id: q.id, ok: false, why: String((e && e.message) || e).slice(0, 200), view: await view() }
-    }
-    log(`page request ${q.id}: ${done.ok ? 'done' : done.why}`)
-    await api('POST', `${base}/page`, done)
-  }
+  return { title: String(tab.title || '').replace(`${marker} `, '').slice(0, 200), url: String(tab.url || '').slice(0, 500) }
 }
 
 async function presents() {
   const r = await api('GET', `${base}/present`)
   if (r.status !== 200 || superseded) return
-  const want = { id: Number(r.j.id) || 0, url: typeof r.j.url === 'string' ? r.j.url : null }
+  const want = { id: Number(r.j.id) || 0, space: Number.isInteger(r.j.space) && r.j.space > 0 ? r.j.space : null }
+  const marker = typeof r.j.marker === 'string' && r.j.marker ? r.j.marker : null
   if (!want.id || (showing && showing.id === want.id)) return
   let done
   try {
-    if (want.url) {
-      await present(want.url)
+    if (want.space) {
+      const shown = await present(want.space, marker)
       showing = want
-      done = { id: want.id, ok: true, view: await view() }
-      log(`presenting ${want.url} (request ${want.id})`)
+      presentSince = Date.now()
+      done = { id: want.id, ok: true, shown }
+      log(`sharing browser space ${want.space}: ${shown.url} (request ${want.id})`)
     } else {
       await closePresentation()
       showing = want
       done = { id: want.id, ok: true }
-      log(`stopped presenting (request ${want.id})`)
+      log(`stopped sharing (request ${want.id})`)
     }
   } catch (e) {
-    showing = { id: want.id, url: null }
-    done = { id: want.id, ok: false, why: String((e && e.message) || e).slice(0, 200) }
+    done = { id: want.id, ok: false, why: String((e && e.message) || e).slice(0, 300) }
     log(`request ${want.id} not done:`, done.why)
-    if (presentTask && !(await look() || {}).presenting) await closePresentation().catch(() => {})
-    showing = { id: want.id, url: null }
+    // An earlier share Meet still shows goes on; otherwise nothing is shared.
+    const still = !!(await look() || {}).presenting
+    if (!still) await closePresentation().catch(() => {})
+    showing = { id: want.id, space: still && showing ? showing.space : null }
   }
   await page.evaluate(v => { window.__mmhubShowing = v }, showing).catch(() => {})
   await api('POST', `${base}/present`, done)
+}
+
+// ---- looking at what someone presents (meeting_screen)
+// In the Meet tab: a frame of the biggest live video on screen (a presentation is shown
+// big), as a JPEG at most 1600 px wide, and who Meet says is presenting.
+const SCREEN = () => {
+  const vids = [...document.querySelectorAll('video')].filter(v => v.videoWidth > 0 && v.readyState >= 2)
+  const area = v => { const r = v.getBoundingClientRect(); return Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0)) }
+  const v = vids.sort((a, b) => area(b) - area(a))[0]
+  let presenter = ''
+  const re = /^(.{1,60}?)\s+(?:is presenting|sedang (?:melakukan |memberikan )?presentasi|sedang mempresentasikan)/i
+  for (const el of document.querySelectorAll('[aria-label], div, span')) {
+    const t = ((el.childElementCount === 0 ? el.textContent : '') || el.getAttribute('aria-label') || '').trim()
+    const m = re.exec(t)
+    if (m && !/^(you|anda)$/i.test(m[1])) { presenter = m[1]; break }
+  }
+  if (!v || area(v) < 20000) return { presenter }
+  const k = Math.min(1, 1600 / v.videoWidth)
+  const c = document.createElement('canvas')
+  c.width = Math.round(v.videoWidth * k)
+  c.height = Math.round(v.videoHeight * k)
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height)
+  return { presenter, data: c.toDataURL('image/jpeg', 0.8).split(',')[1], w: c.width, h: c.height }
+}
+
+const looked = new Set()
+
+async function screens() {
+  const r = await api('GET', `${base}/screen`)
+  const reqs = (r.status === 200 && Array.isArray(r.j.requests) && r.j.requests) || []
+  for (const q of reqs) {
+    if (looked.has(q.id) || superseded) continue
+    looked.add(q.id)
+    let done
+    try {
+      const got = await page.evaluate(SCREEN)
+      if (got && got.data) done = { id: q.id, ok: true, how: 'video', presenter: got.presenter || '', data: got.data }
+      else {
+        // No presentation video to read: the meeting as the capture sees it.
+        const shot = await page.cdp('Page.captureScreenshot', { format: 'jpeg', quality: 70 })
+        done = { id: q.id, ok: true, how: 'tab', presenter: (got && got.presenter) || '', data: shot.data }
+      }
+    } catch (e) {
+      done = { id: q.id, ok: false, why: String((e && e.message) || e).slice(0, 200) }
+    }
+    log(`screen request ${q.id}: ${done.ok ? `${done.how}${done.presenter ? ` (${done.presenter} presents)` : ''}` : done.why}`)
+    await api('POST', `${base}/screen`, done)
+  }
 }
 
 // ---- the lobby: who waits to join is told to the hub
@@ -713,12 +648,10 @@ if (adopted) {
 if (adopted) {
   // Carry on presenting what the earlier run presented.
   const was = await page.evaluate(() => window.__mmhubShowing || null).catch(() => null)
-  if (was && was.url) {
-    presentTask = await taskSpace(`mmhub present ${CFG.code}`)
-    presentPage = (await presentTask.pages())[0] ?? presentTask.page('p1')
+  if (was && was.space) {
     showing = was
     presentSince = Date.now()
-    log(`carried on presenting ${was.url}`)
+    log(`carried on with the share of browser space ${was.space}`)
   }
 }
 const keepSent = () => page.evaluate(s => { window.__mmhubSent = s }, sentState(tracker)).catch(() => {})
@@ -771,16 +704,14 @@ while (!endReason && !hubDone && !superseded) {
     const s = await look()
     if (s && !s.inCall && (s.ended || !s.joinable)) { endReason = s.endText || 'the capture browser is no longer in the call'; break }
     // Someone stopped the presentation in Meet (or presented over it).
-    if (s && showing && showing.url && !s.presenting && now - presentSince > 8000) {
-      const id = showing.id
+    if (s && showing && showing.space && !s.presenting && now - presentSince > 8000) {
+      const { id, space } = showing
+      const gone = !(await listTaskSpaces().catch(() => [])).some(x => x.id === space)
       await closePresentation()
-      showing = { id, url: null }
-      await api('POST', `${base}/present`, { id, ok: false, stopped: true, why: 'the presentation was stopped in Meet' })
+      showing = { id, space: null }
+      await page.evaluate(v => { window.__mmhubShowing = v }, showing).catch(() => {})
+      await api('POST', `${base}/present`, { id, ok: false, stopped: true, why: gone ? `browser space ${space} was closed (finish() ends sharing)` : 'the shared tab was closed, or the presentation was stopped in Meet' })
     }
-  }
-  if (showing && showing.url && now - frameAt > 600) {
-    frameAt = now
-    await frame()
   }
   if (now - readAt > 2000) {
     readAt = now
@@ -791,7 +722,7 @@ while (!endReason && !hubDone && !superseded) {
     await postChat()
     await admits()
     await presents()
-    await pageActs()
+    await screens()
   }
   if (now - lobbyAt > 4000) {
     lobbyAt = now
