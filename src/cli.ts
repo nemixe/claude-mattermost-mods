@@ -43,6 +43,23 @@
  *   mmhub laya status | restart | logs [-n N] | use ollama|serve | uninstall
  *   mmhub openrouter [status] | key | model <id>
  *                                   the OpenRouter judge: key (read from stdin into .env), model (any OpenRouter id)
+ *   mmhub decide [status] | on [--port N] [--judge laya|openrouter] | off
+ *                                   the decide endpoint: the hub's judge (Laya or OpenRouter, TRIGGER.md rules) over
+ *                                   HTTP on 127.0.0.1 (POST /v1/decide, Bearer key in <state>/decide-key), for layers
+ *                                   that bring other conversations (a meeting's live captions) to a Claude session
+ *   mmhub decide test "<line>" [--from NAME] [--ws W] [--judge laya|openrouter] [--bot NAME]
+ *                                   judge one line through the running hub
+ *   mmhub meeting [list] [--all] | end <code|link>
+ *                                   live Google Meet meetings joined from threads (join_meeting): their threads and
+ *                                   transcripts; end one now (its router then summarizes it in its thread)
+ *   mmhub meeting names [name[,name…]|off]
+ *                                   words people call the assistant by in meetings (besides its username), which
+ *                                   captions get right: a line with one goes to the router without the judge
+ *   mmhub meeting capture restart <code|link>
+ *                                   a new run of a live meeting's capture (after an update): it takes over the tab
+ *   mmhub meeting capture [ego-browser|off]
+ *                                   who reads a joined meeting's captions: the hub, through ego browser (signed in to
+ *                                   your Google account; it joins with mic and camera off), or another source (off)
  *   mmhub reload                    re-read config.json (sessions move if their provider changed)
  *
  * Scheduled jobs (at set times the hub hands an instruction to a router of the workspace):
@@ -89,7 +106,9 @@ import { paths, ROOT } from './shared/paths'
 import { SESSION_KEY_RE, type HubSnapshot, type SessionSnapshot } from './shared/snapshot'
 import { errMsg, fmtAge, isPidAlive, readEnvFile, readJson, setEnvVar, writeJsonAtomic } from './shared/util'
 import { Database } from 'bun:sqlite'
-import { isThreadMode, isTrigger, judged, loadConfig } from './hub/config'
+import { DEFAULT_DECIDE_PORT, isThreadMode, isTrigger, judged, JUDGES, loadConfig } from './hub/config'
+import { decideKeyFile, ensureDecideKey } from './hub/decideapi'
+import { egoBrowserBin } from './hub/capture'
 import { apiOf, modelReady, OPENROUTER_KEY, openRouterReady, type OpenRouterCall, type OpenRouterConfig } from './hub/openrouter'
 import { personalityOf, PERSONALITY_FILE, PERSONALITY_MAX } from './hub/prompts'
 import {
@@ -468,6 +487,11 @@ async function ws(): Promise<never> {
       console.log(`trigger${w.trigger ? '' : ' (config.json)'}: ${tr}${tr === 'openrouter' ? ` (${cfg.openrouter.model})` : ''}${judged(tr) ? ` — rules: ${trig.own ? triggerFile(w.dir) : 'built-in (no TRIGGER.md)'}` : ''}`)
       const mode = effective(cfg, w).threadMode
       console.log(`threads${w.threadMode ? '' : ' (config.json)'}: ${modeText(mode)}`)
+      if (mode === 'solo') {
+        console.log(`effort: ${judged(tr)
+          ? `chosen per message by ${tr === 'laya' ? 'Laya' : cfg.openrouter.model} (low to xhigh; one more call per message)`
+          : `the worker model's own level (a laya or openrouter trigger would choose it per message)`}`)
+      }
       const pers = personalityOf(cfg, w)
       console.log(pers
         ? `\npersonality (${pers.source}${pers.cut ? `, cut to its first ${PERSONALITY_MAX} characters` : ''}):\n${pers.text}`
@@ -757,6 +781,59 @@ async function openrouter(): Promise<never> {
     }
     default:
       out(false, 'usage: mmhub openrouter [status] | key | model <id>')
+  }
+}
+
+/** `mmhub decide …`: the decide endpoint (decideapi.ts). */
+async function decide(): Promise<never> {
+  const cfg = loadConfig(p.config)
+  const [, op, ...rest] = args
+  const { f, words } = flags(rest, ['--port', '--judge', '--from', '--ws', '--bot'])
+  if (f.judge !== undefined && !(JUDGES as readonly string[]).includes(f.judge)) out(false, `--judge must be ${JUDGES.join(' or ')}`)
+  const tell = async (): Promise<string> => {
+    if (!(await hubRunning())) return 'The hub is not running; it opens the endpoint when it starts.'
+    const r = await controlOp('reload')
+    return r.ok ? 'The hub has the new settings.' : `The hub didn't reload: ${r.error ?? r.text ?? 'no reason given'}.`
+  }
+  switch (op) {
+    case undefined:
+    case 'status': {
+      const d = cfg.decideApi
+      if (!d) out(true, 'decide endpoint: off (mmhub decide on)')
+      const up = await fetch(`http://127.0.0.1:${d.port}/health`, { signal: AbortSignal.timeout(2000) }).then(r => r.ok, () => false)
+      const judge = d.judge ?? (judged(cfg.trigger) ? cfg.trigger : 'laya')
+      out(up, `decide endpoint: http://127.0.0.1:${d.port}/v1/decide, ${up ? 'answering' : 'not answering (is the hub running? mmhub status)'}; judge ${judge} unless a request names a workspace or judge; key in ${decideKeyFile(p)}`)
+    }
+    case 'on': {
+      const port = f.port === undefined ? (cfg.decideApi?.port ?? DEFAULT_DECIDE_PORT) : Number(f.port)
+      if (!Number.isInteger(port) || port < 1 || port > 65535) out(false, '--port must be a port number')
+      ensureDecideKey(p)
+      const raw = readJson<Record<string, unknown>>(p.config, () => ({}))
+      const prev = (raw.decideApi ?? {}) as Record<string, unknown>
+      raw.decideApi = { ...prev, port, ...(f.judge ? { judge: f.judge } : {}) }
+      writeJsonAtomic(p.config, raw)
+      out(true, `decide endpoint on: http://127.0.0.1:${port}/v1/decide, key in ${decideKeyFile(p)} (0600). ${await tell()}`)
+    }
+    case 'off': {
+      const raw = readJson<Record<string, unknown>>(p.config, () => ({}))
+      delete raw.decideApi
+      writeJsonAtomic(p.config, raw)
+      out(true, `decide endpoint off. ${await tell()}`)
+    }
+    case 'test': {
+      const text = words.join(' ').trim()
+      if (!text) out(false, 'usage: mmhub decide test "<line>" [--from NAME] [--ws W] [--judge laya|openrouter] [--bot NAME]')
+      if (!(await hubRunning())) out(false, 'hub is not running')
+      const r = await controlOp('decide', {
+        newest: { user: f.from ?? 'someone', text },
+        ...(f.ws ? { workspace: f.ws } : {}),
+        ...(f.judge ? { judge: f.judge } : {}),
+        ...(f.bot ? { bot: f.bot } : {}),
+      }, 30_000)
+      out(r.ok, r.text ?? r.error ?? '')
+    }
+    default:
+      out(false, 'usage: mmhub decide [status] | on [--port N] [--judge laya|openrouter] | off | test "<line>" [--from NAME] [--ws W]')
   }
 }
 
@@ -1294,6 +1371,50 @@ async function main(): Promise<never> {
     case 'agent': return agent()
     case 'laya': return laya()
     case 'openrouter': return openrouter()
+    case 'decide': return decide()
+    case 'meeting':
+    case 'meetings': {
+      if (args[1] === 'names') {
+        const raw = readJson<Record<string, unknown>>(p.config, () => ({}))
+        const meetingsRaw = { ...((raw.meetings as Record<string, unknown> | undefined) ?? {}) }
+        const given = args.slice(2).join(' ')
+        if (!given) {
+          const now = loadConfig(p.config).meetings.callNames ?? []
+          out(true, `meeting call names: ${now.length ? now.join(', ') : 'none'} (and the bot's username). Set: mmhub meeting names asisten[,jarvis] | off`)
+        }
+        if (given === 'off') delete meetingsRaw.callNames
+        else meetingsRaw.callNames = given.split(/[,\s]+/).map(x => x.trim().toLowerCase()).filter(Boolean)
+        raw.meetings = meetingsRaw
+        writeJsonAtomic(p.config, raw)
+        const live = (await hubRunning()) ? await controlOp('reload').then(r => r.ok, () => false) : false
+        const set = loadConfig(p.config).meetings.callNames ?? []
+        out(true, `meeting call names: ${set.length ? set.join(', ') : 'none'} (and the bot's username): a line that says one reaches the router without the judge${live ? ' (the hub reloaded config.json)' : '. Run mmhub reload if the hub is running'}.`)
+      }
+      if (args[1] === 'capture' && args[2] === 'restart') {
+        if (!(await hubRunning())) out(false, 'hub is not running')
+        if (!args[3]) out(false, 'usage: mmhub meeting capture restart <code|link>')
+        const r = await controlOp('meeting', { op: 'recapture', code: args[3] })
+        out(r.ok, (r.ok ? r.text : r.error) ?? '')
+      }
+      if (args[1] === 'capture') {
+        const cfg = loadConfig(p.config)
+        const want = args[2]
+        if (want === undefined) out(true, `meeting capture: ${cfg.meetings.capture}${cfg.meetings.capture === 'ego-browser' ? ` (${egoBrowserBin(cfg) ?? 'ego-browser not found: set meetings.egoBrowserBin'})` : ''}`)
+        if (want !== 'ego-browser' && want !== 'off') out(false, 'usage: mmhub meeting capture [ego-browser|off]')
+        if (want === 'ego-browser' && !egoBrowserBin(cfg)) out(false, "ego-browser is not on the hub's PATH: set meetings.egoBrowserBin in config.json")
+        const raw = readJson<Record<string, unknown>>(p.config, () => ({}))
+        raw.meetings = { ...((raw.meetings as object | undefined) ?? {}), capture: want }
+        writeJsonAtomic(p.config, raw)
+        const live = (await hubRunning()) ? await controlOp('reload').then(r => r.ok, () => false) : false
+        const api = cfg.decideApi ? '' : ' It needs the local API too: mmhub decide on.'
+        out(true, `meeting capture: ${want}${live ? ' (the hub reloaded config.json)' : '. Run mmhub reload if the hub is running'}.${want === 'ego-browser' ? api : ''}`)
+      }
+      if (!(await hubRunning())) out(false, 'hub is not running')
+      const op = args[1] === 'end' ? 'end' : 'list'
+      if (args[1] && args[1] !== 'end' && args[1] !== 'list' && args[1] !== '--all') out(false, 'usage: mmhub meeting [list] [--all] | end <code|link>')
+      const r = await controlOp('meeting', { op, code: args[2], all: argv.includes('--all') })
+      return out(r.ok, r.text ?? r.error ?? '')
+    }
     case 'start': return start()
     case 'stop': return stop()
     case 'status': return status()

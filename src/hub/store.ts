@@ -455,7 +455,21 @@ export class Store {
 
   threadByRouter(key: string): ThreadRow | undefined {
     const r = this.db.query('SELECT * FROM threads WHERE router_key = ?').get(key) as Raw | null
-    return r ? toThread(r) : undefined
+    if (r) return toThread(r)
+    // A meeting session (hub.ts createMeetingSession): the thread its meeting was joined from.
+    const m = this.meetingSession(key)
+    return m ? this.thread(m.threadId) : undefined
+  }
+
+  /** A meeting's own session: the meeting and the thread it was joined from. */
+  meetingSession(key: string): { code: string; threadId: string } | undefined {
+    const v = key.startsWith('r-') ? this.get(`meetsess:${key}`) : undefined
+    if (!v) return undefined
+    try {
+      return JSON.parse(v) as { code: string; threadId: string }
+    } catch {
+      return undefined
+    }
   }
 
   threads(workspace?: string): ThreadRow[] {
@@ -753,6 +767,12 @@ export class Store {
 
   del(k: string): void {
     this.db.query('DELETE FROM kv WHERE k = ?').run(k)
+  }
+
+  /** Every key that starts with `prefix`, with its value. */
+  kvPrefix(prefix: string): [string, string][] {
+    const rows = this.db.query("SELECT k, v FROM kv WHERE substr(k, 1, ?) = ? ORDER BY k").all(prefix.length, prefix) as Raw[]
+    return rows.map(r => [String(r.k), String(r.v)])
   }
 
   close(): void {

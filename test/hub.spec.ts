@@ -18,6 +18,7 @@ import { Hub, type BridgeConn } from '../src/hub/hub'
 import { delegate, handleCall, ToolError } from '../src/hub/tools'
 import { control } from '../src/hub/control'
 import { addJob, runDueJobs } from '../src/hub/jobs'
+import { addLines, checkSummaries, getMeeting, sweepMeetings } from '../src/hub/meetings'
 import { otherAgentCheck } from '../src/hub/agents'
 import { workspaceTitle } from '../src/hub/links'
 import { addRepoTool } from '../src/hub/addrepo'
@@ -1320,6 +1321,120 @@ describe('trigger mention-only', () => {
   }, T)
 })
 
+describe('a live meeting joined from a thread', () => {
+  test("it gets its own session with a worker's tools: lines for the bot reach it, a mention in the thread is told of the transcript, and leaving asks it for a summary", async () => {
+    const { hub, tmux, w, p } = setup({ decideApi: { port: 8789 } }, dir => {
+      writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['*'], channels: {}, pending: {} }))
+    })
+    hub.bot = { id: 'BOT', username: 'hubbot' }
+    bindChannel(p.bindings, 'C1', 'demo')
+    const rkey = hub.createRouter({ threadId: 'T3', channelId: 'C1', workspace: w, label: 'standup' })
+    await expect(handleCall(hub, 'w-x', 'join_meeting', { url: 'abc-defg-hij' })).rejects.toThrow()
+    const joined = await handleCall(hub, rkey, 'join_meeting', { url: 'https://meet.google.com/abc-defg-hij' })
+    expect(joined).toContain('Joined meeting abc-defg-hij for this thread')
+    const mkey = getMeeting(hub, 'abc-defg-hij')!.sessionKey!
+    expect(joined).toContain(`The meeting has its own session (${mkey})`)
+    // A solo session (launched like a worker: all tools), tied to the thread, not its own.
+    expect(hub.store.session(mkey)).toMatchObject({ role: 'router', solo: true })
+    expect(hub.store.thread('T3')!.routerKey).toBe(rkey)
+    expect(hub.store.threadByRouter(mkey)!.id).toBe('T3')
+    expect(hub.label(mkey)).toBe('Meeting abc-defg-hij')
+    const file = getMeeting(hub, 'abc-defg-hij')!.file
+    expect(file.startsWith(join(w.dir, 'meetings'))).toBe(true)
+
+    // It starts right away, told what it is.
+    const mb = await connect(hub, tmux, mkey, 1)
+    expect(tmux.launches[0]!.argv).not.toContain('Read,Grep,Glob')
+    await until('the start reaches the meeting session', () => mb.got.length === 1)
+    expect(mb.got[0]!.meta).toMatchObject({ kind: 'meeting_start', meeting: 'abc-defg-hij' })
+    expect(hub.hookContext(mkey)).toContain('You are the session of meeting abc-defg-hij')
+    await hook(hub, mkey, 'Stop')
+
+    const judge = (async (_u: string | URL | Request, init?: RequestInit) => {
+      const last = (JSON.parse(String(init!.body)) as { state: string }).state.split('\n').pop()!
+      const yes = /claude/i.test(last)
+      return Response.json({ answers: { who: { probabilities: { hubbot: yes ? 0.9 : 0.05, nobody: yes ? 0.1 : 0.95 } } } })
+    }) as unknown as typeof fetch
+    const r = await addLines(hub, 'abc-defg-hij', { lines: [{ user: 'Ana', text: 'the deploy is stuck' }, { user: 'Budi', text: 'Claude, what changed since yesterday?' }] }, judge)
+    await r.judged
+    expect(readFileSync(file, 'utf8')).toContain('Ana: the deploy is stuck')
+    await until('the line reaches the meeting session', () => mb.got.length === 2)
+    expect(mb.got[1]!.meta).toMatchObject({ kind: 'meeting', meeting: 'abc-defg-hij' })
+    expect(mb.got[1]!.content).toContain('Budi: Claude, what changed since yesterday?')
+    expect(hub.store.messagesFor(rkey, ['queued', 'delivered', 'interrupted'])).toEqual([])
+    // Its tools act for the thread the meeting was joined from.
+    // (This meeting's captions come from elsewhere, so its chat is closed to the hub: the meeting was found.)
+    await expect(handleCall(hub, mkey, 'meeting_chat', { text: 'Nothing changed.' })).rejects.toThrow('captions come from another source')
+
+    // Someone @mentions the bot in the thread: the thread's own session is told where the transcript is.
+    const post = { id: 'M1', root_id: 'T3', user_id: 'U1', channel_id: 'C1', message: '@hubbot what did Ana say about the deploy?', create_at: Date.now() } as MMPost
+    await hub.enqueue(() => hub.onPosted(post, 'O'))
+    const mention = hub.store.messagesFor(rkey, ['queued', 'delivered', 'interrupted']).find(m => m.meta.message_id === 'M1')!
+    expect(mention.content).toContain(`Its whole transcript is ${file}`)
+
+    expect(await handleCall(hub, rkey, 'leave_meeting', {})).toContain('left meeting abc-defg-hij')
+    await until('the summary request reaches the meeting session', () => mb.got.length === 3)
+    expect(mb.got[2]!.meta).toMatchObject({ kind: 'meeting_ended' })
+    expect(mb.got[2]!.content).toContain('post one summary of the whole meeting in this thread')
+    expect(getMeeting(hub, 'abc-defg-hij')!.status).toBe('ended')
+    await expect(handleCall(hub, rkey, 'leave_meeting', {})).rejects.toThrow('in no live meeting')
+  }, T)
+})
+
+describe('a meeting that ends after its session has', () => {
+  test('the meeting session is resumed with its memory, asked for the summary, and posts it in the thread the meeting started from', async () => {
+    const { hub, tmux, w, p, posts } = setup({ decideApi: { port: 8789 } }, dir => {
+      writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['*'], channels: {}, pending: {} }))
+    })
+    hub.bot = { id: 'BOT', username: 'hubbot' }
+    bindChannel(p.bindings, 'C1', 'demo')
+    const rkey = hub.createRouter({ threadId: 'T3', channelId: 'C1', workspace: w, label: 'standup' })
+    await handleCall(hub, rkey, 'join_meeting', { url: 'abc-defg-hij' })
+    const mkey = getMeeting(hub, 'abc-defg-hij')!.sessionKey!
+    const mb = await connect(hub, tmux, mkey, 1)
+    await until('the start reaches it', () => mb.got.length === 1)
+    await hook(hub, mkey, 'Stop')
+    const judge = (async (_u: string | URL | Request, init?: RequestInit) => {
+      const last = (JSON.parse(String(init!.body)) as { state: string }).state.split('\n').pop()!
+      const yes = /claude/i.test(last)
+      return Response.json({ answers: { who: { probabilities: { hubbot: yes ? 0.9 : 0.05, nobody: yes ? 0.1 : 0.95 } } } })
+    }) as unknown as typeof fetch
+    await (await addLines(hub, 'abc-defg-hij', { user: 'Ana', text: 'Claude, keep notes please' }, judge)).judged
+    await until('the line reaches it', () => mb.got.length === 2)
+    await hook(hub, mkey, 'Stop')
+
+    // Its conversation so far, as Claude Code keeps it (what --resume reads).
+    const row = hub.store.session(mkey)!
+    const tp = transcriptPath(row.cwd, row.sessionId)
+    mkdirSync(dirname(tp), { recursive: true })
+    writeFileSync(tp, JSON.stringify({ type: 'user', sessionId: row.sessionId, message: { role: 'user', content: 'Claude, keep notes please' } }) + '\n')
+
+    // The session ends (idle) while the meeting goes on; captions keep being saved.
+    await hub.enqueue(() => hub.close(mkey, 'idle'))
+    expect(hub.store.session(mkey)!.status).toBe('stopped')
+    await (await addLines(hub, 'abc-defg-hij', { lines: [{ user: 'Budi', text: 'we ship Friday' }, { user: 'Ana', text: 'agreed' }] }, judge)).judged
+    expect(tmux.launches.length).toBe(1) // nothing for the bot: it stays closed
+
+    // No captions for 15 minutes: the meeting ends, and the closed session is resumed for the summary.
+    await hub.enqueue(() => sweepMeetings(hub, Date.now() + 16 * 60_000))
+    const m = getMeeting(hub, 'abc-defg-hij')!
+    expect(m.status).toBe('ended')
+    const again = await connect(hub, tmux, mkey, 2)
+    expect(tmux.launches[1]!.argv).toContain('--resume')
+    await until('the summary request reaches it', () => again.got.length === 1)
+    expect(again.got[0]!.meta).toMatchObject({ kind: 'meeting_ended', thread_id: 'T3', meeting: 'abc-defg-hij' })
+    expect(again.got[0]!.content).toContain(`Its whole transcript is ${m.file}`)
+
+    const before = posts.length
+    await handleCall(hub, mkey, 'reply', { text: '**Standup summary**: ship Friday (Budi), agreed by Ana.' })
+    expect(posts.slice(before)).toEqual([expect.objectContaining({ root_id: 'T3', message: expect.stringContaining('Standup summary') })])
+    await hook(hub, mkey, 'Stop')
+    await hub.enqueue(() => checkSummaries(hub))
+    expect(getMeeting(hub, 'abc-defg-hij')!.summary!.posted).toBeNumber()
+    expect(hub.store.thread('T3')!.routerKey).toBe(rkey)
+  }, T)
+})
+
 describe('trigger openrouter', () => {
   test('a hosted decision model judges replies in followed threads, with the key from .env; when it fails, only mentions get through', async () => {
     let toBot = 0.1
@@ -2292,7 +2407,7 @@ describe('solo threads (threadMode "solo": no router)', () => {
     expect(argv).not.toContain('--tools') // not the router's read-only set
     expect(flag(argv, '--permission-mode')).toBe('acceptEdits')
     expect(argv).not.toContain('--effort') // routerArgs (--effort low) are for routers
-    expect(argv).not.toContain('--plugin-dir')
+    expect(flag(argv, '--plugin-dir')).toEndWith('/session-mod') // its effort can be chosen per message (effort.ts)
     expect(mcpEnv(hub, rkey)).toMatchObject({ MMHUB_ROLE: 'router', MMHUB_SOLO: '1' })
 
     const prompt = readFileSync(flag(argv, '--append-system-prompt-file')!, 'utf8')
@@ -2456,4 +2571,87 @@ describe('personality: ROUTER.md opens the prompt of every session that talks to
     rmSync(join(w.dir, 'ROUTER.md'))
     expect(hub.hookContext(skey)).toContain('Your personality: none is set (no ROUTER.md)')
   })
+})
+
+describe('solo threads: the workspace\'s judge chooses each message\'s effort', () => {
+  test('held until judged, then the turn runs at it; a busy session is only raised; a judge that fails lets messages through and rests', async () => {
+    let asked = 0
+    let hold: Promise<void> | undefined
+    let fail = false
+    const laya = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { state: string; questions: Record<string, unknown> }
+        if (!body.questions.effort) return Response.json({ answers: { who: { type: 'choice', probabilities: { hubbot: 0.9, nobody: 0.1 } } } })
+        asked++
+        if (hold) await hold
+        if (fail) return Response.json({ error: 'model not loaded' }, { status: 500 })
+        const newest = body.state.split('\n').at(-1)!
+        const level = /thanks/.test(newest) ? 'low' : /refactor/.test(newest) ? 'xhigh' : 'medium'
+        return Response.json({ answers: { effort: { type: 'choice', probabilities: { low: 0.1, medium: 0.1, high: 0.1, xhigh: 0.1, [level]: 0.7 } } } })
+      },
+    })
+    try {
+      const { hub, tmux, w, p, others } = setup({ laya: { url: `http://127.0.0.1:${laya.port}`, timeoutMs: 2000 } }, dir => {
+        writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['U1'], channels: {}, pending: {} }))
+      })
+      hub.bot = { id: 'BOT', username: 'hubbot' }
+      setWorkspaceTrigger(loadConfig(p.config), 'demo', 'laya')
+      bindChannel(p.bindings, 'C1', 'demo')
+      const effort = (key: string) => hub.effortOf(key)
+      const send = (thread: string, id: string, message: string) => hub.enqueue(() => hub.onPosted({ id, root_id: thread, user_id: 'U1', channel_id: 'C1', message, create_at: Date.now() } as MMPost, 'O'))
+
+      // Router mode: no effort question (the router chooses each task's).
+      const router = hub.createRouter({ threadId: 'T6', channelId: 'C1', workspace: w, label: 'router thread' })
+      others.push({ id: 'T6', root_id: '', user_id: 'U1', channel_id: 'C1', message: '@hubbot hi', create_at: 0 } as MMPost)
+      await send('T6', 'R1', '@hubbot refactor the auth module')
+      await connect(hub, tmux, router, 1)
+      expect(asked).toBe(0)
+
+      setWorkspaceThreadMode(hub.cfg, 'demo', 'solo')
+      const key = hub.createRouter({ threadId: 'T7', channelId: 'C1', workspace: loadWorkspace(hub.cfg, 'demo')!, label: 'solo thread' })
+      others.push({ id: 'T7', root_id: '', user_id: 'U1', channel_id: 'C1', message: '@hubbot hi', create_at: 0 } as MMPost)
+      await send('T7', 'M1', '@hubbot refactor the auth module')
+      const b = await connect(hub, tmux, key, 2)
+      await until('M1 reaches the session', () => b.got.length === 1)
+      expect(asked).toBe(1)
+      expect(effort(key)).toBe('xhigh')
+
+      // Busy: "thanks" doesn't slow the work in hand.
+      await send('T7', 'M2', '@hubbot thanks!')
+      await until('M2 reaches the session', () => b.got.length === 2)
+      expect(effort(key)).toBe('xhigh')
+      // Idle: it goes down.
+      await hook(hub, key, 'Stop')
+      await send('T7', 'M3', '@hubbot thanks again')
+      await until('M3 reaches the session', () => b.got.length === 3)
+      expect(effort(key)).toBe('low')
+
+      // A ready session gets the message only once its effort is chosen.
+      await hook(hub, key, 'Stop')
+      let open!: () => void
+      hold = new Promise(r => (open = r))
+      await send('T7', 'M4', '@hubbot now refactor the billing code')
+      await until('the judge is asked', () => asked === 4)
+      await Bun.sleep(100)
+      expect(b.got.length).toBe(3)
+      open()
+      hold = undefined
+      await until('M4 reaches the session', () => b.got.length === 4)
+      expect(effort(key)).toBe('xhigh')
+      expect(b.got[3]!.content).toContain('now refactor the billing code')
+
+      // The judge fails: the message goes in at the level it has, and the judge rests a minute.
+      await hook(hub, key, 'Stop')
+      fail = true
+      await send('T7', 'M5', '@hubbot thanks')
+      await until('M5 reaches the session', () => b.got.length === 5)
+      expect(effort(key)).toBe('xhigh')
+      await send('T7', 'M6', '@hubbot thanks once more')
+      await until('M6 reaches the session', () => b.got.length === 6)
+      expect(asked).toBe(5) // M6 wasn't judged
+    } finally {
+      laya.stop(true)
+    }
+  }, T)
 })

@@ -79,9 +79,11 @@ Arguments passed: `$ARGUMENTS`
   `workerModel`, with all tools and `workerPermissionMode`, in its own worktrees (branch
   `mm/r-<id>`, through `prepare_repo`), with 🔐 prompts in its thread. That saves the
   router's own usage (it reads every message and every worker report) at the cost of a
-  worker pool shared across threads, the router's effort choice per task (the session
-  runs at `workerModel`'s default, or `--effort` in `workerArgs`) and the worker cleanup
-  job. A thread keeps the mode it started with, so for an A/B test set one workspace to
+  worker pool shared across threads and the worker cleanup job. With no router to choose
+  each task's effort, the workspace's judge chooses each message's (low to xhigh) when the
+  trigger is `laya` or `openrouter`: one more call per message from a person or a
+  scheduled job, free with Laya; with any other trigger the session runs at
+  `workerModel`'s own level (or `--effort` in `workerArgs`). `mmhub ws show` says which. A thread keeps the mode it started with, so for an A/B test set one workspace to
   `solo` and leave a comparable one on `router`. `inherit` goes back to config.json
   `threadMode`. Run `mmhub ws mode <ws> <mode>`; without a mode it shows the current one.
   Solo sessions count toward `maxLiveRouters` and close after `idleMinutes.router`.
@@ -99,7 +101,8 @@ Arguments passed: `$ARGUMENTS`
   language, a small cost per judged reply. Before turning it on, tell the user plainly
   that each reply without a mention in a followed thread sends its text, up to 10 earlier
   posts, the thread's usernames and the rules to OpenRouter (by default only to providers
-  that keep no prompts). It needs a key: the user runs `mmhub openrouter key` **in their
+  that keep no prompts). In a `solo` workspace every message from a person (mentions and
+  DMs too) and each scheduled job's instruction also goes to it, to choose its effort. It needs a key: the user runs `mmhub openrouter key` **in their
   own terminal** and pastes it there; never ask for the key in chat or put it in a
   command line. `mmhub openrouter model <id>` picks the model (default
   `google/gemini-decision-1`, Google's decision model; `openai/gpt-6-luna-decisions` is

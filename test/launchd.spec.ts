@@ -13,9 +13,12 @@ import { AGENT_LABEL, isCustom, readAgent, servesState } from '../src/launchd'
 const ROOT = join(import.meta.dir, '..')
 const CLI = join(ROOT, 'src', 'cli.ts')
 const pids: number[] = []
+/** Each test's folder: a stand-in hub launchctl started may not have written its lock yet. */
+const dirs: string[] = []
 
 afterEach(() => {
   for (const pid of pids.splice(0)) try { process.kill(pid, 'SIGKILL') } catch {}
+  for (const dir of dirs.splice(0)) Bun.spawnSync(['pkill', '-KILL', '-f', `${dir}/fakehub.ts`])
 })
 
 /** Holds the lock, answers on the socket (shutdown too) and logs that it is ready. */
@@ -31,11 +34,14 @@ Bun.listen({ unix: dir + '/hub.sock', socket: { data(s, d) {
   }
 } } })
 appendFileSync(process.argv[3], '[now] mmhub hub: ready\\n')
+// No test needs it this long: never left running, whatever the test did.
+setTimeout(() => process.exit(0), 120_000)
 `
 
 function setup(o: { loaded?: boolean; fail?: string } = {}) {
   // Short: a unix socket's path has room for about 100 characters.
   const dir = mkdtempSync(join('/tmp', 'mmhub-la-'))
+  dirs.push(dir)
   const state = join(dir, 'state')
   const bin = join(dir, 'bin')
   const agents = join(dir, 'Library', 'LaunchAgents')

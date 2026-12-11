@@ -7,7 +7,7 @@ import type { On, TurnStepInput } from 'claude-code'
 import { register } from './register'
 
 const STATE = '/state/mmhub/'
-const FILE = '/state/mmhub/sessions/w-abc123/effort'
+const fileOf = (key: string) => `/state/mmhub/sessions/${key}/effort`
 
 /**
  * The module, loaded by each test beside the plugin under test: `claude plugin
@@ -21,7 +21,7 @@ function world(on: On, file: string | undefined, key = 'w-abc123') {
   const sent: (string | number | undefined)[] = []
   mock.env(on, { MMHUB_STATE_DIR: STATE, MMHUB_SESSION_KEY: key })
   on('fs.read', (_, e) => {
-    if (e.path !== FILE || file === undefined) throw new Error(`ENOENT: ${e.path}`)
+    if (e.path !== fileOf(key) || file === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: file }
   })
   on('turn.step', async function* (_, e) {
@@ -64,7 +64,13 @@ test('a subagent keeps its own, and a model without effort is sent none', MOD, a
   expect(sent).toEqual(['low', undefined])
 })
 
-test('only a worker of the hub reads a file', MOD, async ($, on) => {
+test('a solo thread session reads its file too (the workspace\'s judge chose the level)', MOD, async ($, on) => {
+  const sent = world(on, 'high\n', 'r-abc123')
+  await step($)
+  expect(sent).toEqual(['high'])
+})
+
+test('only a session of the hub reads a file', MOD, async ($, on) => {
   const sent = world(on, 'max', '../../etc')
   await step($)
   expect(sent).toEqual(['medium'])

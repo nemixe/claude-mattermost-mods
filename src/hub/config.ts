@@ -46,6 +46,51 @@ export function judgeName(t: Trigger | undefined): string {
   return t === 'openrouter' ? 'the OpenRouter model' : 'Laya'
 }
 
+/** The judges a request to the decide endpoint may name (decideapi.ts). */
+export const JUDGES = ['laya', 'openrouter'] as const
+export type Judge = (typeof JUDGES)[number]
+
+export const DEFAULT_DECIDE_PORT = 8789
+
+/** `decideApi` in config.json: the decide endpoint's port, and the judge for requests that name neither one nor a workspace. */
+export type DecideApiConfig = { port: number; judge?: Judge }
+
+/** A usable `decideApi`, else undefined (the endpoint stays off). */
+export function decideApiOf(raw: unknown): DecideApiConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  const port = r.port === undefined ? DEFAULT_DECIDE_PORT : r.port
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return undefined
+  return { port, ...((JUDGES as readonly unknown[]).includes(r.judge) ? { judge: r.judge as Judge } : {}) }
+}
+
+/** Live meetings joined from threads (meetings.ts). */
+export type MeetingsConfig = {
+  /** End a meeting after this many minutes without a caption. */
+  idleEndMinutes: number
+  /** End a joined meeting that sent no caption at all within this many minutes. */
+  startWaitMinutes: number
+  /** End any meeting after this many hours. */
+  maxHours: number
+  /** Lines before the newest that the router is handed with it. */
+  contextLines: number
+  /** Who reads the captions: "ego-browser" (the hub runs it, capture.ts), or "off" (another source sends them). */
+  capture: 'off' | 'ego-browser'
+  /** The ego-browser command (default: on the hub's PATH). */
+  egoBrowserBin?: string
+  /** CSS selectors for Meet's captions, when its page changed (capture.ts). */
+  captionSelectors?: { region?: string; block?: string; speaker?: string; text?: string }
+  /** Log the first caption blocks the capture reads. */
+  captureDebug?: boolean
+  /**
+   * Names people call the assistant by in meetings, besides its username: words captions
+   * get right. A line with one goes to the router without the judge.
+   */
+  callNames?: string[]
+}
+
+export const DEFAULT_MEETINGS: MeetingsConfig = { idleEndMinutes: 15, startWaitMinutes: 60, maxHours: 8, contextLines: 12, capture: 'off' }
+
 export type HubConfig = {
   workspacesDir: string
   routerModel: string
@@ -125,6 +170,13 @@ export type HubConfig = {
   laya: LayaConfig
   /** The OpenRouter judge for trigger "openrouter" (openrouter.ts DEFAULT_OPENROUTER); its key is OPENROUTER_API_KEY in .env. */
   openrouter: OpenRouterConfig
+  /**
+   * The decide endpoint (decideapi.ts): the same judge, over HTTP on 127.0.0.1, for
+   * conversations outside Mattermost (a meeting's live captions). Unset: off.
+   */
+  decideApi?: DecideApiConfig
+  /** Live meetings joined from threads (meetings.ts): when one counts as ended, and how much the router is handed. */
+  meetings: MeetingsConfig
 }
 
 export const DEFAULT_CONFIG: HubConfig = {
@@ -151,6 +203,7 @@ export const DEFAULT_CONFIG: HubConfig = {
   unfollowAfter: 0,
   laya: DEFAULT_LAYA,
   openrouter: DEFAULT_OPENROUTER,
+  meetings: DEFAULT_MEETINGS,
 }
 
 export function loadConfig(file: string): HubConfig {
@@ -172,7 +225,32 @@ export function loadConfig(file: string): HubConfig {
       : DEFAULT_CONFIG.otherAgents,
     laya: { ...DEFAULT_LAYA, ...(raw.laya ?? {}) },
     openrouter: { ...DEFAULT_OPENROUTER, ...(raw.openrouter ?? {}) },
+    decideApi: decideApiOf(raw.decideApi),
+    meetings: meetingsOf(raw.meetings),
   }
+}
+
+/** `meetings`, each setting a positive number or its default. */
+function meetingsOf(raw: unknown): MeetingsConfig {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const out: MeetingsConfig = { ...DEFAULT_MEETINGS }
+  for (const k of ['idleEndMinutes', 'startWaitMinutes', 'maxHours', 'contextLines'] as const) {
+    const v = r[k]
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) out[k] = k === 'contextLines' ? Math.min(50, Math.floor(v)) : v
+  }
+  if (r.capture === 'ego-browser') out.capture = 'ego-browser'
+  if (typeof r.egoBrowserBin === 'string' && r.egoBrowserBin.trim()) out.egoBrowserBin = expandHome(r.egoBrowserBin.trim())
+  if (r.captionSelectors && typeof r.captionSelectors === 'object') {
+    const sel = Object.fromEntries(Object.entries(r.captionSelectors as Record<string, unknown>)
+      .filter(([k, v]) => ['region', 'block', 'speaker', 'text'].includes(k) && typeof v === 'string' && v.trim()))
+    if (Object.keys(sel).length) out.captionSelectors = sel
+  }
+  if (r.captureDebug === true) out.captureDebug = true
+  if (Array.isArray(r.callNames)) {
+    const names = [...new Set(r.callNames.filter((x): x is string => typeof x === 'string').map(x => x.trim().toLowerCase()).filter(x => x && x.length <= 40))].slice(0, 10)
+    if (names.length) out.callNames = names
+  }
+  return out
 }
 
 /** A number of hours ≥ 0 (cleanupHours), else undefined. */

@@ -263,7 +263,7 @@ async function start(hub: Hub, job: JobRow, runId: number, slot: number, when: s
     workspace: w.name,
     ts: new Date(slot).toISOString(),
   }
-  const { id } = await hub.deliver(thread.routerKey, routerText(job, when), meta)
+  const { id } = await hub.deliver(thread.routerKey, routerText(job, when), meta, { effort: { job: job.text } })
   hub.store.patchRun(runId, { threadId: thread.id, inboxId: id })
   hub.store.patchJob(job.id, { lastThread: thread.id })
   hub.status.changed()

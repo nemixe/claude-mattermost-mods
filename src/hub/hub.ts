@@ -17,6 +17,8 @@ import { AccessStore, issuePairingCode, ownerNeedsBotCheck, pruneExpired } from 
 import { authStatusInTmux, type AuthStatus } from './authcheck'
 import { BackgroundTasks, type BackgroundTask } from './background'
 import type { HubConfig } from './config'
+import { DecideApi } from './decideapi'
+import { meetingNote, meetingRoutes, meetingSessionNote, sweepMeetings } from './meetings'
 import { loadConfig } from './config'
 import { answerWorkspace, askWorkspace, runCommand } from './commands'
 import { buildDigest } from './digest'
@@ -27,6 +29,7 @@ import { originKey } from './newthread'
 import { workerSkills } from './skills'
 import { keepServing, serveKey, servePaths, warmUp, type Keeper } from './layaserve'
 import { classifyLater, countSkipped, following, inDM, noteDM, setFollowing, takeSkipped } from './trigger'
+import { judgeEffort, judgesEffort, nextEffort, type EffortSource } from './effort'
 import { canRestartNow, classifyFailure, dueForIdleClose, isLive, looksBusy, noticeForRetry, pickEvictee, planStart, RestartBudget, retryDelay, type ReapView } from './lifecycle'
 import type { Mattermost, MMPost, MMReaction } from './mattermost'
 import { answeredText, PermissionDesk, promptText, staleText } from './permissions'
@@ -56,6 +59,8 @@ type Live = {
   ready: boolean
   /** A start is in progress (dialogs being answered). */
   starting: boolean
+  /** A solo thread session's messages held until the judge has chosen their effort (effort.ts), by inbox id. */
+  awaitingEffort?: Set<number>
   spawnedAt: number
   /** Id of the current launch (MMHUB_SPAWN in its environment; hooks carry it back). */
   spawnId?: string
@@ -130,6 +135,8 @@ export class Hub {
   readonly status: StatusWriter
   readonly startedAt = Date.now()
   bot = { id: '', username: '' }
+  /** The decide endpoint (decideapi.ts), while config.json sets `decideApi`. */
+  readonly decideApi = new DecideApi()
   /** Threads where the hub asked "which workspace?" → the post that started it. */
   readonly awaiting = new Map<string, { channelId: string; channelType: string; post: MMPost; askedAt: number }>()
 
@@ -188,6 +195,11 @@ export class Hub {
       this.live.set(key, l)
     }
     return l
+  }
+
+  /** The hub's local API (decide endpoint and meeting capture) as config.json says: on, moved, or off. */
+  keepLocalApi(): void {
+    this.decideApi.keep(this, (req, url) => meetingRoutes(this, req, url))
   }
 
   /** Re-read config.json. Returns why it couldn't be (the settings from before stay). */
@@ -341,6 +353,8 @@ export class Hub {
   /** Display label of a session (thread label or worker title). */
   label(key: string): string {
     if (key.startsWith('w-')) return this.store.worker(key)?.title ?? key
+    const meeting = this.store.meetingSession(key)
+    if (meeting) return `Meeting ${meeting.code}`
     return this.store.threadByRouter(key)?.label ?? key
   }
 
@@ -605,6 +619,24 @@ export class Hub {
     return key
   }
 
+  /**
+   * A meeting's own session: a solo session (all of a worker's tools, launched like one)
+   * that hears the meeting, acts for the people in it, and posts its summary in the thread
+   * the meeting was joined from. It is not that thread's session: the thread keeps its own.
+   */
+  createMeetingSession(o: { threadId: string; workspace: Workspace; code: string }): string {
+    const key = `r-${shortId(8)}`
+    const now = Date.now()
+    const eff = effective(this.cfg, o.workspace)
+    this.store.insertSession({
+      key, role: 'router', workspace: o.workspace.name, sessionId: randomUUID(), status: 'stopped', pinned: false,
+      model: eff.workerModel, cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0, solo: true,
+    })
+    this.store.set(`meetsess:${key}`, JSON.stringify({ code: o.code, threadId: o.threadId }))
+    this.status.changed()
+    return key
+  }
+
   /** `direct`: a direct session (store.ts WorkerRow.direct), in the workspace folder itself. */
   createWorker(o: { workspace: Workspace; title: string; summary: string; direct?: boolean }): string {
     const key = `w-${shortId(8)}`
@@ -753,7 +785,8 @@ export class Hub {
       extraArgs: readOnly ? this.cfg.routerArgs : this.cfg.workerArgs,
       files,
       autocompact: readOnly ? this.cfg.routerAutocompact : undefined,
-      ...(row.role === 'worker' ? { workerMod: join(ROOT, 'session-mod') } : {}),
+      // The mod that sets each request's effort: workers (the router's choice), solo sessions (the judge's).
+      ...(row.role === 'worker' || solo ? { workerMod: join(ROOT, 'session-mod') } : {}),
       ...(solo ? { solo: true } : {}),
     })
     const folders = addedDirs(argv, row.cwd)
@@ -886,7 +919,7 @@ export class Hub {
    * reads it ends, so an interrupted router gets it again. Sent now when the
    * session is ready, otherwise queued and the session started. Call on the chain.
    */
-  async deliver(key: string, content: string, meta: Record<string, string>): Promise<{ state: 'delivered' | 'queued'; id: number }> {
+  async deliver(key: string, content: string, meta: Record<string, string>, o: { effort?: EffortSource } = {}): Promise<{ state: 'delivered' | 'queued'; id: number }> {
     const l = this.liveOf(key)
     // A thread another router started (new_thread): its router learns how with its first message.
     const origin = key.startsWith('r-') ? this.store.get(originKey(key)) : undefined
@@ -896,10 +929,13 @@ export class Hub {
     }
     const id = this.store.insertMessage({ sessionKey: key, content, meta, state: 'queued', createdAt: Date.now() })
     this.status.changed()
+    // A solo thread session: the judge chooses the message's effort first (a stopped session starts meanwhile).
+    const judgedBy = o.effort ? judgesEffort(this, key) : undefined
+    if (judgedBy) this.chooseEffort(key, id, judgedBy, o.effort!)
     if (this.held(key)) return { state: 'queued', id } // goes in with the scheduled retry
     if (l.ready && l.conn) {
       this.deliverPending(key)
-      return { state: 'delivered', id }
+      return { state: judgedBy ? 'queued' : 'delivered', id }
     }
     await this.ensureStarted(key)
     return { state: 'queued', id }
@@ -922,8 +958,32 @@ export class Hub {
       return
     }
     const pending = this.store.pendingMessages(key)
-    for (const m of pending) this.sendMessage(key, m)
+    for (const m of pending) {
+      if (l.awaitingEffort?.has(m.id)) break // it and those after it wait for its effort: they go in order
+      this.sendMessage(key, m)
+    }
     if (pending.some(m => m.state === 'interrupted')) l.resumeNote = undefined
+  }
+
+  /**
+   * Hold a message to a solo thread session while the workspace's judge chooses its
+   * effort (off the chain), then set the level and deliver. A busy session is never
+   * lowered; when the judge can't say, the session keeps its level.
+   */
+  private chooseEffort(key: string, id: number, w: Workspace, src: EffortSource): void {
+    const l = this.liveOf(key)
+    ;(l.awaitingEffort ??= new Set()).add(id)
+    void judgeEffort(this, w, src).then(v => this.enqueue(() => {
+      this.liveOf(key).awaitingEffort?.delete(id)
+      if (v) {
+        const current = this.effortOf(key)
+        const busy = this.store.session(key)?.status === 'busy'
+        const level = nextEffort(current, v.level, busy)
+        if (level) this.setEffort(key, level)
+        log('lifecycle', `${key}: message ${id} judged ${v.level} effort by ${v.by} (${v.p.toFixed(2)})${level ? '' : ` → stays at ${current ?? 'its default'}${busy ? ' while busy' : ''}`}`)
+      }
+      this.deliverPending(key)
+    }))
   }
 
   private sendMessage(key: string, m: MessageRow): void {
@@ -1239,6 +1299,8 @@ export class Hub {
     if (!w) return undefined
     if (row.role === 'router' && row.solo) {
       const t = this.store.threadByRouter(key)
+      const meeting = this.store.meetingSession(key)
+      const note = meeting ? `\n\n${meetingSessionNote(this, key, meeting.code)}` : ''
       return soloContext(w, {
         threadId: t?.id ?? '?', permalink: t ? this.permalink(t.id) : '?', key,
         trees: this.store.soloTrees(key),
@@ -1246,7 +1308,7 @@ export class Hub {
         trigger: t && inDM(this, t.id) ? 'mention' : effective(this.cfg, w).trigger,
         unfollowAfter: this.cfg.unfollowAfter,
         skills: workerSkills(w),
-      })
+      }) + note
     }
     if (row.role === 'router') {
       const t = this.store.threadByRouter(key)
@@ -1623,9 +1685,9 @@ export class Hub {
     const digest = buildDigest(this.store.postsSince(t.id, t.cursor, 'w-'), titles, Date.now())
     const tw = this.ws(t.workspace)
     const skipped = takeSkipped(this, t.id, tw ? effective(this.cfg, tw).trigger : undefined)
-    const content = [digest.text, skipped, post.message].filter(Boolean).join('\n\n')
+    const content = [digest.text, skipped, meetingNote(this, t.id), post.message].filter(Boolean).join('\n\n')
     if (digest.cursor) this.store.setCursor(t.id, digest.cursor)
-    await this.deliver(t.routerKey, content, meta)
+    await this.deliver(t.routerKey, content, meta, { effort: { post } })
   }
 
   async onReaction(r: MMReaction): Promise<void> {
@@ -1679,7 +1741,8 @@ export class Hub {
     const sp = servePaths(this.p)
     const all = this.workspaces()
     if (all.some(w => w.unreadable)) return // what they want isn't known: leave it as it is
-    const wanted = all.some(w => effective(this.cfg, w).trigger === 'laya')
+    // The decide endpoint judges with Laya too, unless it is set to OpenRouter.
+    const wanted = all.some(w => effective(this.cfg, w).trigger === 'laya') || (!!this.cfg.decideApi && this.cfg.decideApi.judge !== 'openrouter')
     try {
       const r = await keepServing({ tmux: this.tmux, laya: this.cfg.laya, sp, wanted, k: this.layaKeeper, now: Date.now() })
       if (r === 'started') void warmUp(this.cfg.laya, serveKey(sp)).then(m => log('trigger', `laya-serve: ${m}`))
@@ -1694,6 +1757,7 @@ export class Hub {
 
   async reap(): Promise<void> {
     await this.keepLaya()
+    await sweepMeetings(this).catch(err => log('meeting', `sweep: ${errMsg(err)}`))
     const now = Date.now()
     const liveRows = this.store.sessions().filter(s => isLive(s.status))
     for (const s of liveRows) {
@@ -1921,6 +1985,7 @@ export class Hub {
     })
     this.armTimers()
     void this.enqueue(() => this.keepLaya())
+    this.keepLocalApi()
     // Ticks that keep coming after the machine sleeps (Bun's pending timers may not): see onTick.
     this.ticker = new Ticker((now, gap) => this.onTick(now, gap))
     this.ticker.start()
@@ -1991,6 +2056,7 @@ export class Hub {
     this.stopping = true
     this.ticker?.stop()
     for (const t of this.timers) clearInterval(t)
+    this.decideApi.stop()
     this.mm.stop()
     this.status.stop()
     this.status.write()

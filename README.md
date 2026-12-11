@@ -349,7 +349,10 @@ fraction of a cent), and `mmhub doctor` checks it too.
 
 Everything else is as with Laya: the bot follows threads from a mention until they are
 unfollowed, the workspace's `TRIGGER.md` rules apply, and a thread of only the bot and one
-person needs no judge. The model gets the same view of the thread (who is in it, up to
+person needs no judge. In a [solo workspace](#solo-threads-no-router) it also chooses each
+message's effort, so then every message from a person (and each scheduled job's
+instruction) goes to it, one more call each
+([Effort per message](#effort-per-message-solo-threads)). The model gets the same view of the thread (who is in it, up to
 `openrouter.messages` (10) posts before the reply, the reply marked `>>`) and the rules. A
 decision model gets Laya's own questions and is decided as Laya is: the reply is for the
 bot when "talking to the bot" is at least `openrouter.threshold` (0.5) likely, a rule
@@ -374,6 +377,170 @@ nor train on prompts (`openrouter.dataCollection: "deny"`; `"allow"` lifts it). 
 live under `"openrouter"` in `config.json`: `model`, `api`, `url`, `timeoutMs`,
 `messages`, `dataCollection`, the three thresholds, and `reasoningEffort` for chat models
 that think.
+
+### The same judge for other conversations: the decide endpoint
+
+Layers that bring another conversation to a Claude session (a Google Meet meeting's live
+captions, say) can ask the hub's judge, line by line, whether a line is said to the
+assistant. It is the judgement replies in followed threads get: Laya or the OpenRouter
+model, the same questions, thresholds and TRIGGER.md rules.
+
+```sh
+mmhub decide on [--port 8789] [--judge laya|openrouter]   # off: mmhub decide off
+mmhub decide test "Claude, can you note that?" --from ana   # one line through the running hub
+```
+
+The hub then listens on `127.0.0.1` only. Every request but `GET /health` needs the key in
+`<state>/decide-key` (made 0600 by `mmhub decide on`):
+
+```sh
+curl -s http://127.0.0.1:8789/v1/decide -H "Authorization: Bearer $(cat ~/.claude/channels/mattermost-hub/decide-key)" -d '{
+  "bot": "claude",
+  "newest": {"user": "Ana", "text": "Claude, can you write down the action items?"},
+  "earlier": [{"user": "Budi", "text": "we ship on Friday"}],
+  "people": ["Ana", "Budi", {"user": "claude", "bot": true}]
+}'
+# {"yes":true,"p":0.81,"why":"its own reading","judge":"laya","model":"laya","ms":140}
+```
+
+- `newest` is the line to judge; `earlier` the lines before it, oldest first (the judge
+  reads the last `laya.messages` / `openrouter.messages` of them).
+- `people`: everyone in the conversation. With only the assistant and the speaker, every
+  line is for the assistant and no judge is asked.
+- `bot`: the assistant's name there (default the hub bot's username); Laya also knows it
+  as "Claude, the bot or the AI".
+- `workspace`: use its TRIGGER.md rules, and its judge when its trigger has one. `rules`
+  (`{"answer": [...], "ignore": [...]}`, or TRIGGER.md text) replaces them; `judge` picks
+  one. Otherwise the judge is `decideApi.judge`, else the hub's trigger's, else Laya.
+- `mentioned`: who the line addresses by name (default: its `@names`).
+
+Answers: 200 with the verdict, 400 for a request it can't use, 401 without the key, 502
+when the judge failed: unlike in threads, the caller decides what an unjudged line does.
+There is no CORS, so web pages can't call it; a local process or a browser extension's
+background worker can. The same judgement is control op `decide` on the hub's socket.
+With the OpenRouter judge the lines leave the machine, as above. While the endpoint is on
+and judges with Laya, the hub keeps laya-serve running (when it runs it).
+
+### Live meetings (Google Meet)
+
+Ask the bot in a thread to join a meeting ("@hubbot join https://meet.google.com/abc-defg-hij").
+Its router calls `join_meeting`, and from then on:
+
+- **Every caption is saved**, as it arrives, to `<workspace>/meetings/<date>-<code>.md`
+  (`[time] speaker: text`, one caption per line), whatever the judge says.
+- **Each meeting has its own session.** `join_meeting` (from a router or a solo thread)
+  starts a meeting session: a solo session launched like a worker (`workerModel`, all
+  tools, `workerPermissionMode`, the ego-browser skill and the rest), tied to the thread
+  the meeting was joined from but not that thread's own session (the thread keeps its
+  router or solo session for its messages). It starts right away, is listed as
+  `Meeting <code>`, and gets everything about the meeting; when the meeting ends it posts
+  the summary in that thread. Its context, re-sent at every start, says what it is.
+- **Only lines said to the assistant reach it.** Each line is judged like a reply in a
+  followed thread (Laya or OpenRouter, the workspace's TRIGGER.md), in order. A line that
+  passes reaches the meeting session (`kind="meeting"`) with the dozen lines before it
+  and the transcript's path. A judge that fails hands nothing on; the session hears how
+  many lines weren't judged with the next one.
+- **The meeting is a conversation of its own.** The people in it are the people the
+  meeting session works for: it does what they ask itself (commands, files, the browser,
+  admitting people, presenting pages), and answers them only in Meet's chat with
+  `meeting_chat` (at most 500 characters), never in the thread. The thread gets the
+  summary at the end and only what someone asks to have posted there. The capture posts
+  each answer within seconds and writes it to the transcript once it is in the chat
+  (`hubbot (chat): …`); one the chat doesn't take is tried 4 times, then the router hears
+  (it doesn't post it in the thread). With captions from another source, the router
+  answers in the thread.
+- **What people write in Meet's chat counts too.** The capture keeps the chat panel open
+  and sends each new message (not its own) to the hub, written to the transcript as
+  `Ami (chat): …` and judged the same way as a caption: one judge for both.
+- **It can present.** `meeting_present` shares a web page or a file on the machine (an
+  HTML page a worker made, an image, a PDF) as the meeting's screen share: the capture
+  opens it in another ego task space and draws it into Meet's presentation about once a
+  second. Meet asks the page for a screen and gets that drawing instead, so the desktop
+  itself is never shared. `stop: true` ends it; someone stopping it in Meet is reported.
+  `meeting_page` works the page like a person presenting: scroll, find text, click a
+  link or button by its text, type into a field, go back. Both tools wait for the
+  capture and return what is on screen (text in view, what can be clicked), so the
+  router sees what the meeting sees.
+- **An assistant, not a narrator.** In the meeting the router just does what it is asked:
+  it doesn't announce what it does or can't do, and writes only answers, or one short
+  question when it needs to know what someone wants.
+- **Call it by a name captions get right.** Meet's captions often mangle a bot's
+  username (and turn "Claude" into "kode" in Indonesian). `mmhub meeting names asisten`
+  sets words the assistant answers to (`meetings.callNames`, besides its username): a
+  line that says one, as a whole word, reaches the router without the judge.
+- **It lets people in.** The capture browser is signed in as the account that owns the
+  meeting, so it can admit people from the lobby. It tells the router who waits
+  (`kind="meeting_lobby"`), the router says so in Meet's chat, and when someone in the
+  meeting or the thread asks ("admit Ami") it calls `meeting_admit`: the capture clicks
+  Admit and the router hears how it went.
+- **An @mention in the thread knows the meeting.** While the thread is in a live meeting,
+  each message to its router says where the transcript is, so "what did Ana say about the
+  deploy?" is answered from the whole meeting, not only the lines it was handed.
+- **When the meeting ends, it is summarized in the thread.** It ends when the capture
+  source says so, the router leaves it (`leave_meeting`), no caption arrived for
+  `meetings.idleEndMinutes` (15), none at all within `meetings.startWaitMinutes` (60) of
+  joining, or after `meetings.maxHours` (8). The router then reads the whole transcript and
+  posts one summary: what it was about, decisions, action items, open questions. The
+  transcript stays in the workspace. The summary always goes to the thread the meeting
+  was joined from, even when its router session has ended meanwhile (idle, stopped, or
+  the hub restarted): the request waits in that router's inbox, and the router is resumed
+  with its memory to answer it. If the turn that read it posts nothing in the thread, the
+  hub asks once more; `mmhub meeting --all` shows whether each summary was posted.
+
+**Who reads the captions.** With ego browser on the hub's machine, the hub does it itself:
+
+```sh
+mmhub decide on                      # the local API the capture sends to
+mmhub meeting capture ego-browser    # off: another source sends the captions
+```
+
+Then `join_meeting` also starts a capture: a detached process in the hub's tmux
+(`mmhub-meet-<code>`, running `ego-browser nodejs` on a script the hub writes, 0600, under
+`<state>/meetings/`), so it outlives Claude sessions and hub restarts. In ego browser,
+signed in to your Google account, it opens the meeting, turns microphone and camera off,
+joins (or asks to: someone in the call must let it in within `meetings.startWaitMinutes`;
+when your account is already in the call on another device it joins in Meet's companion
+mode, which plays and records no sound, and never "switches" the call away from you),
+turns captions on, and sends each caption once it has settled for 3 s. The router hears
+once it is following the meeting, and of any problem (not signed in, not let in, captions
+won't turn on). It ends the meeting when the page says it ended or its tab is closed; when
+the hub ends it first, it leaves the call within seconds. A capture that dies with the
+meeting still live is started again, at most 3 times. ego keeps running a script after
+its tmux session is gone, so each start has a number and the hub refuses an older
+start's requests (409): that one stops without touching the call, and captions are never
+read twice. Its log:
+`<state>/meetings/<code>.capture.log`.
+
+It joins as your Google account, so others in the call see you (twice, if you are in it
+too), and their words are written down: tell them. It reads Meet's caption panel (English
+and Indonesian labels); when Meet changes its page, `meetings.captionSelectors`
+(`{region, block, speaker, text}`, CSS) override how, and `meetings.captureDebug: true`
+logs the first blocks read.
+
+**Another capture source** sends the captions through the hub's local API
+(`mmhub decide on`), behind the same key:
+
+```
+GET  /v1/meetings                 the live meetings (capture only these)
+GET  /v1/meetings/<code>          one meeting (404: never joined)
+POST /v1/meetings/<code>/lines    {"lines": [{"user": "Ana", "text": "…", "at": 1765357200000, "via"?: "chat"}], "participants": ["Ana", "Budi"]}
+POST /v1/meetings/<code>/end      {"reason": "left the call"}
+POST /v1/meetings/<code>/status   {"state": "captions_on" | "waiting" | "problem", "detail": "…"}
+GET  /v1/meetings/<code>/chat     → {"messages": [{"id": 1, "text": "…"}]}   the router's replies to post
+POST /v1/meetings/<code>/lobby    {"waiting": ["Ami"]}                       who waits to join
+GET  /v1/meetings/<code>/admit    → {"requests": [{"id": 1, "name": "Ami"}]}  whom the thread let in
+POST /v1/meetings/<code>/admit    {"done": [{"id": 1, "name": "Ami"}], "failed": [{"id": 2, "why": "…"}]}
+GET  /v1/meetings/<code>/present  → {"id": 3, "url": "https://…" | null}      what to present (null: nothing)
+POST /v1/meetings/<code>/present  {"id": 3, "ok": true, "view": {…}} | {"id": 3, "ok": false, "why": "…", "stopped"?: true}
+GET  /v1/meetings/<code>/page     → {"requests": [{"id": 1, "act": {"click": "Next"}}]}   things to do on the presented page
+POST /v1/meetings/<code>/page     {"id": 1, "ok": true, "view": {"url", "title", "scrolled", "text", "clickable", "fields"}}
+POST /v1/meetings/<code>/chat     {"sent": [1], "failed": [{"id": 2, "why": "…"}]}
+```
+
+Send each caption once, when it is final. `participants` (everyone in the call, when the
+source can see it) helps the judge: with fewer than two people known it isn't told who is
+there. Lines for a meeting no thread joined are refused (404). `mmhub meeting` lists the
+live meetings; `mmhub meeting end <code>` ends one now.
 
 ## Other workspaces and DMs
 
@@ -546,10 +713,14 @@ itself** (⚡ in `mmhub status`, `!ws` and the panel):
   scheduled jobs, `new_thread`, `add_repo`, `send_dm`, `message_workspace`, and answering
   other workspaces' requests and private questions. Those all open a session of the
   workspace's mode.
+- Its effort: with no router to choose it, the workspace's judge does. Under a `laya` or
+  `openrouter` trigger, each message from a person or a scheduled job waits until that
+  model has said how much work it asks for, then the turn runs at that level
+  ([Effort per message](#effort-per-message-solo-threads)). Under `mention` or
+  `mention-only` it runs at `workerModel`'s own level (or `--effort` in `workerArgs`).
 - What it gives up: a worker pool shared across threads (each thread's session has
-  only its own memory), the router's effort per task (it runs at `workerModel`'s default
-  level, or `--effort` in `workerArgs`), and the worker cleanup job. It counts toward
-  `maxLiveRouters` and closes after `idleMinutes.router`, like a router.
+  only its own memory), and the worker cleanup job. It counts toward `maxLiveRouters`
+  and closes after `idleMinutes.router`, like a router.
 
 A thread keeps the mode it started with: switching a workspace changes only its new
 threads, so for an A/B test put one workspace on `solo`, keep a comparable one on
@@ -610,6 +781,11 @@ mmhub repo add <ws> <path|git-url> [--name n] | rm <ws> <name>
 mmhub lookup user <username> | lookup channel <team> <channel>
 mmhub agent install [--force] | uninstall               # macOS: start the hub at login (launchd)
 mmhub laya install [--port N] [--device D] [--english-only] | status | restart | logs | use ollama|serve | uninstall
+mmhub decide [status] | on [--port N] [--judge laya|openrouter] | off | test "<line>" [--from NAME] [--ws W]
+mmhub meeting [list] [--all] | end <code|link>          # live Google Meet meetings joined from threads
+mmhub meeting capture [ego-browser|off]                 # the hub reads their captions through ego browser
+mmhub meeting capture restart <code|link>               # a new capture run takes over its tab (after an update)
+mmhub meeting names [name[,name…]|off]                  # words the assistant answers to in meetings
 mmhub provider list | add <name> <kind> [--env K=V]… | login <name> | secret <name> <VAR> | check <name>
 mmhub provider use <ws|--hub> <name>… | use <ws> --inherit | reset <name> | rm <name> [--purge]
 mmhub cron list [<ws>] | show <id> | rm|pause|resume|run <id> | next "<schedule>" [--tz ZONE] [-n N]
@@ -642,7 +818,9 @@ itself, see [Lifecycle](#lifecycle); 0 = never), `busyWatchdogMinutes` (30), `ro
 `unfollowAfter` (0: a thread stays followed until someone asks to stop; with `laya` or
 `openrouter`, a number makes the hub stop by itself after this many posts without one from
 the bot), `openrouter` ([above](#a-hosted-judge-openrouter)), `laya`
-(`{url: "http://127.0.0.1:11434", model: "laya", threshold: 0.45, ruleThreshold: 0.85, kindThreshold: 0.7, timeoutMs: 5000, messages: 10}`).
+(`{url: "http://127.0.0.1:11434", model: "laya", threshold: 0.45, ruleThreshold: 0.85, kindThreshold: 0.7, timeoutMs: 5000, messages: 10}`),
+`decideApi` (unset: off; `{port: 8789, judge?}`, see [the decide endpoint](#the-same-judge-for-other-conversations-the-decide-endpoint)),
+`meetings` (`{idleEndMinutes: 15, startWaitMinutes: 60, maxHours: 8, contextLines: 12, capture: "off"}`, plus `egoBrowserBin`, `captionSelectors`, `captureDebug`; see [Live meetings](#live-meetings-google-meet)).
 A workspace's `workspace.json` can override models, permission mode, idle minutes,
 `providers`, `trigger` and `threadMode`, and sets which workspaces may ask it (`acceptFrom`,
 [above](#other-workspaces-and-dms)).
@@ -696,7 +874,7 @@ inside the hub's tmux (`tmux -L mmhub new-session -s mmhub-login claude`, then
 | model | `routerModel` + `--effort low` | `workerModel`, at the effort its router chose for the task | `workerModel` |
 | tools | `--tools Read,Grep,Glob`, `--permission-mode dontAsk` | default tools, `workerPermissionMode` | same as a worker |
 | extra dirs | repos outside the workspace | `knowledge/`, `inbox/` | repos outside the workspace |
-| mod | none | `--plugin-dir session-mod` ([Effort per task](#effort-per-task)) | same as a worker |
+| mod | none (a solo thread session: `--plugin-dir session-mod`, [Effort per message](#effort-per-message-solo-threads)) | `--plugin-dir session-mod` ([Effort per task](#effort-per-task)) | same as a worker |
 | always | `--mcp-config` (bridge `mmhub` + workspace `.mcp.json`) `--strict-mcp-config`, generated `--settings` (hooks + workspace settings), `--setting-sources project,local`, `--append-system-prompt-file`, `--dangerously-load-development-channels server:mmhub` | same | same |
 
 A [solo thread session](#solo-threads-no-router) is a router launched like a worker: the
@@ -742,6 +920,36 @@ worker never given a level: `workerModel`'s own, or `--effort` in `workerArgs`.
 - Routers learn about `effort` from their context, which a router gets at each start or
   resume: one running from before an update uses it after its next restart
   (`!restart routers`).
+
+### Effort per message (solo threads)
+
+A [solo thread](#solo-threads-no-router) has no router to choose effort, so the workspace's
+judge does, when its trigger has one (`laya` or `openrouter`). For each message from a
+person (an @mention, a judged reply, a DM) or a scheduled job, the hub asks that model one
+question, how much work the message asks for, with the thread as it reads it for the
+trigger:
+
+| level | for |
+| --- | --- |
+| `low` | a greeting, thanks, a yes or no, a quick fact or status |
+| `medium` | a question about code or docs, a lookup, a small change |
+| `high` | a bug to fix, a feature, several files, tests to run |
+| `xhigh` | a design, a migration, a tricky bug, a deep review |
+
+The message waits for the answer (a stopped session starts meanwhile, and messages keep
+their order), then the hub writes the level to the session's effort file and delivers it:
+the whole turn runs at it, through the same mod as a worker's. `max` is never chosen this
+way.
+
+- A busy session is only raised: "thanks" in the middle of a refactor doesn't slow it
+  down. Once idle, the next message's level holds, down as well as up.
+- When the judge fails (Laya down, OpenRouter out of credit, no answer within its
+  `timeoutMs`), the message goes in at the session's current level, and the judge isn't
+  asked again for a minute, so messages don't each wait out a timeout.
+- It is one more call per message: free with Laya, a fraction of a cent with OpenRouter.
+  With OpenRouter, every message in a solo workspace's threads (mentions and DMs too) and
+  each scheduled job's instruction go to it, not only the replies it judges.
+- The hub logs each choice (`judged xhigh effort by Laya (0.70)`) in `hub.log`.
 
 ### Code Mode
 
@@ -867,7 +1075,7 @@ leaves it alone.
 ```bash
 bun test            # hub tests in test/ (inbound table, lifecycle, providers, hub, …)
 bun run typecheck
-claude plugin test . # the mods' tests: the panel's (hooks/*.test.tsx) and the workers' effort mod's (session-mod/); tsc -p hooks type-checks the panel
+claude plugin test . # the mods' tests: the panel's (hooks/*.test.tsx) and the effort mod's for workers and solo sessions (session-mod/); tsc -p hooks type-checks the panel
 bun scripts/e2e.ts  # real hub + real claude sessions against an in-memory Mattermost
 claude plugin validate . && claude plugin validate session-mod
 ```

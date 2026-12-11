@@ -158,7 +158,7 @@ export function inDM(hub: Hub, threadId: string): boolean {
  * it (Laya judges replies only), and the gap: posts since the bot's last one there,
  * this one included.
  */
-async function thread(hub: Hub, post: MMPost, n: number): Promise<{ earlier: ChatLine[]; people: Person[]; gap: number }> {
+export async function thread(hub: Hub, post: MMPost, n: number): Promise<{ earlier: ChatLine[]; people: Person[]; gap: number }> {
   if (!post.root_id) return { earlier: [], people: [], gap: 0 }
   const res = await hub.mm.getThread(post.root_id)
   const posts = Object.values(res.posts)
@@ -178,7 +178,7 @@ async function thread(hub: Hub, post: MMPost, n: number): Promise<{ earlier: Cha
 }
 
 /** A post with its author's username, and whether a bot account wrote it. */
-async function line(hub: Hub, p: { user_id: string; message: string }): Promise<ChatLine> {
+export async function line(hub: Hub, p: { user_id: string; message: string }): Promise<ChatLine> {
   return { ...(await author(hub, p.user_id)), text: p.message }
 }
 

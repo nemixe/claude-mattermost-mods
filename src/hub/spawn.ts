@@ -160,7 +160,7 @@ export type LaunchSpec = {
   extraArgs: string[]
   files: SessionFiles
   autocompact?: number
-  /** Workers: the folder of the mod that sets each task's effort (session-mod/). */
+  /** Workers and solo thread sessions: the folder of the mod that sets each request's effort (session-mod/). */
   workerMod?: string
   /** A solo thread session: a router launched like a worker (all tools, the worker permission mode). */
   solo?: boolean

@@ -1,8 +1,9 @@
 /**
- * Loaded into the hub's workers (--plugin-dir): the main loop's model requests
- * go at the effort the router chose for the work in hand. The hub writes it to
- * <state>/sessions/<key>/effort when it sends a task that names one; with no
- * file the session runs at its own level. Subagents keep theirs.
+ * Loaded into the hub's workers and solo thread sessions (--plugin-dir): the main
+ * loop's model requests go at the effort chosen for the work in hand, by the router
+ * for a worker's task, by the workspace's judge (Laya, OpenRouter) for a message to
+ * a solo session. The hub writes it to <state>/sessions/<key>/effort; with no file
+ * the session runs at its own level. Subagents keep theirs.
  *
  * Claude Code's /effort can't do this: in an interactive session it also saves
  * the level as the default for the person's own new sessions.
@@ -23,7 +24,7 @@ export const register: Register = on => {
     // The level the hub chose for this session, if any.
     const [dir, key] = await Promise.all([$.env.get('MMHUB_STATE_DIR'), $.env.get('MMHUB_SESSION_KEY')])
     let level: Level | undefined
-    if (dir && key && /^w-[\w-]+$/.test(key)) {
+    if (dir && key && /^[wr]-[\w-]+$/.test(key)) { // routers never load this mod: only solo sessions among them
       try {
         const text = (await $.fs.read(`${dir.replace(/\/+$/, '')}/sessions/${key}/effort`)).trim()
         if (isLevel(text)) level = text

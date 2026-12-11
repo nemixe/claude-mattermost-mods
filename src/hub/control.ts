@@ -6,6 +6,8 @@
 
 import { SESSION_KEY_RE } from '../shared/snapshot'
 import { errMsg } from '../shared/util'
+import { InputError, judgeLines } from './decideapi'
+import { endMeeting, meetCode, meetings, meetingsText, restartCapture } from './meetings'
 import type { Hub } from './hub'
 import { addJob, getJob, jobsText, jobText, onChain, removeJob, runNow, setPaused } from './jobs'
 import { isLive } from './lifecycle'
@@ -24,6 +26,7 @@ export async function control(hub: Hub, op: string, args: Record<string, unknown
       // Changed provider chains: live sessions move over (after their current turn).
       const moved = await hub.enqueue(() => hub.rebalanceProviders())
       await hub.enqueue(() => hub.keepLaya()) // laya-serve switched on, or its port changed
+      hub.keepLocalApi() // the decide endpoint switched on or off, or moved
       hub.status.write()
       return { ok: true, message: `config reloaded${moved ? `; ${moved} session${moved === 1 ? '' : 's'} moving to another provider` : ''}` }
     }
@@ -50,6 +53,31 @@ export async function control(hub: Hub, op: string, args: Record<string, unknown
       })
       hub.status.write()
       return res
+    }
+    case 'decide': {
+      // One line judged by the hub's judge (decideapi.ts), off the chain: it only reads.
+      try {
+        const v = await judgeLines(hub, args)
+        return { ok: true, message: `${v.yes ? 'for the assistant' : 'not for the assistant'}: ${v.p.toFixed(2)} by ${v.why} (${v.judge}, ${v.model}, ${v.ms} ms)`, data: v }
+      } catch (err) {
+        return { ok: false, message: `${err instanceof InputError ? '' : 'the judge failed: '}${errMsg(err)}` }
+      }
+    }
+    case 'meeting': {
+      const sub = String(args.op ?? 'list')
+      if (sub === 'list') return { ok: true, message: meetingsText(hub, args.all !== true), data: meetings(hub) }
+      if (sub !== 'end' && sub !== 'recapture') return { ok: false, message: `unknown meeting op ${sub.slice(0, 20)} (list|end|recapture)` }
+      const code = meetCode(String(args.code ?? ''))
+      if (!code) return { ok: false, message: 'which meeting? mmhub meeting end <code|link>' }
+      if (sub === 'recapture') {
+        return hub.enqueue(() => restartCapture(hub, code)).then(
+          m => ({ ok: true, message: `meeting ${code}: capture started again (start ${m.capture!.starts}); it takes over the tab in the call` }),
+          (err): ControlResult => ({ ok: false, message: errMsg(err) }),
+        )
+      }
+      const m = await hub.enqueue(() => endMeeting(hub, code, 'ended by an owner (mmhub meeting end)'))
+      if (!m) return { ok: false, message: `meeting ${code} was never joined` }
+      return { ok: true, message: `meeting ${code}: ${m.status}${m.endReason ? ` (${m.endReason})` : ''}; transcript ${m.file}` }
     }
     case 'cron':
       return onChain(hub, () => cron(hub, args)).catch((err): ControlResult => ({ ok: false, message: errMsg(err) }))

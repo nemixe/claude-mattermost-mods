@@ -141,12 +141,19 @@ export function buildDecisionsRequest(cfg: Pick<OpenRouterConfig, 'model' | 'dat
   return { ...body, provider: { data_collection: cfg.dataCollection } }
 }
 
+/** POST /api/alpha/decisions with any questions; the answers as they came (effort.ts asks its own). */
+export async function decisions(cfg: OpenRouterCall, body: Record<string, unknown>, fetchFn: typeof fetch = fetch): Promise<Record<string, { type?: string; probabilities?: Record<string, number> } | undefined>> {
+  const j = (await post(cfg, decisionsUrl(cfg), body, fetchFn)) as { answers?: Record<string, { type?: string; probabilities?: Record<string, number> }> }
+  if (!j.answers) throw new Error('OpenRouter: no answer in its reply')
+  return j.answers
+}
+
 /** POST /api/alpha/decisions; the answers. Throws when the base question has none (a refusal, say). */
 export async function askDecisions(cfg: OpenRouterCall, body: Record<string, unknown>, fetchFn: typeof fetch = fetch): Promise<Answers> {
-  const j = (await post(cfg, decisionsUrl(cfg), body, fetchFn)) as { answers?: Record<string, { type?: string; probabilities?: Record<string, number> }> }
-  const who = j.answers?.who
-  if (!j.answers || !who?.probabilities) throw new Error(`OpenRouter: ${who?.type === 'refusal' ? 'the model declined to answer' : 'no answer in its reply'}`)
-  return j.answers
+  const answers = await decisions(cfg, body, fetchFn)
+  const who = answers.who
+  if (!who?.probabilities) throw new Error(`OpenRouter: ${who?.type === 'refusal' ? 'the model declined to answer' : 'no answer in its reply'}`)
+  return answers
 }
 
 // ---------------------------------------------------------------- chat models
@@ -222,10 +229,15 @@ export function decideChat(a: ChatAnswer, bot: string, nobody = NOBODY): Verdict
   return { yes: false, p: a.confidence, why: a.to === nobody ? 'talking to nobody in particular' : `talking to @${a.to.slice(0, 40)}` }
 }
 
+/** POST chat/completions; the first choice's content, unparsed. Throws on any failure. */
+export async function chatContent(cfg: OpenRouterCall, body: Record<string, unknown>, fetchFn: typeof fetch = fetch): Promise<unknown> {
+  const j = (await post(cfg, `${base(cfg)}/chat/completions`, body, fetchFn)) as { choices?: { message?: { content?: unknown } }[] }
+  return j.choices?.[0]?.message?.content
+}
+
 /** POST chat/completions; the model's answer. Throws on any failure. */
 export async function askChat(cfg: OpenRouterCall, body: Record<string, unknown>, fetchFn: typeof fetch = fetch): Promise<ChatAnswer> {
-  const j = (await post(cfg, `${base(cfg)}/chat/completions`, body, fetchFn)) as { choices?: { message?: { content?: unknown } }[] }
-  return parseAnswer(j.choices?.[0]?.message?.content)
+  return parseAnswer(await chatContent(cfg, body, fetchFn))
 }
 
 // ---------------------------------------------------------------- the judge

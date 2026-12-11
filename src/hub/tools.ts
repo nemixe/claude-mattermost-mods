@@ -12,6 +12,7 @@ import type { Hub } from './hub'
 import { isLive } from './lifecycle'
 import { loadTrigger, MAX_RULES, RULE_MAX_CHARS, saveTrigger, triggerFile, usableRules } from './laya'
 import { listSchedulesTool, scheduleTool, unscheduleTool } from './jobs'
+import { actOnPage, admitToMeeting, beginCapture, presentInMeeting, viewText, waitForCapture, type PageAct, endMeeting, joinMeeting, joinText, liveMeetingOf, MeetingError, sayInMeeting } from './meetings'
 import { answerRequest, forwardAnswer, linkedTo, listWorkspacesText, messageWorkspace, sendDM } from './links'
 import { inDM, setFollowing } from './trigger'
 import type { MMPost } from './mattermost'
@@ -412,6 +413,109 @@ async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<s
       return addRepoTool(hub, key, { source: str(a, 'source')!, name: str(a, 'name', false), messageId: str(a, 'message_id', false) })
     case 'answer_request':
       return answerRequest(hub, key, { text: str(a, 'text')!, verbatim: str(a, 'verbatim', false) })
+    case 'join_meeting': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      return hub.enqueue(async () => {
+        const had = liveMeetingOf(hub, thread.id)
+        try {
+          const m = joinMeeting(hub, { url: str(a, 'url')!, thread })
+          const again = had?.code === m.code
+          const text = joinText(hub, m, again, await beginCapture(hub, m))
+          // Start the meeting's session now, so it is up when the first question comes.
+          if (m.sessionKey && !again) {
+            await hub.deliver(m.sessionKey, `[Meeting ${m.code}: you are its session from now on (your context says how). Nothing to do yet: end this turn without posting anything.]`, { chat_id: thread.channelId, thread_id: thread.id, user: 'meeting', kind: 'meeting_start', meeting: m.code, workspace: thread.workspace, ts: new Date().toISOString() })
+          }
+          return text
+        } catch (err) {
+          if (err instanceof MeetingError) throw new ToolError(err.message)
+          throw err
+        }
+      })
+    }
+    case 'meeting_chat': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      return hub.enqueue(() => {
+        try {
+          const { m, msg } = sayInMeeting(hub, thread.id, str(a, 'text')!)
+          hub.acted(key)
+          return `queued for meeting ${m.code}'s chat (message ${msg.id}): the hub's capture browser posts it there within seconds, and it is in the transcript. If it can't, you hear so (kind="meeting_chat_failed").`
+        } catch (err) {
+          if (err instanceof MeetingError) throw new ToolError(err.message)
+          throw err
+        }
+      })
+    }
+    case 'meeting_admit': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      return hub.enqueue(() => {
+        try {
+          const { m, req } = admitToMeeting(hub, thread.id, str(a, 'name', false))
+          return `asked the capture browser to let ${req.name ?? 'the person waiting'} into meeting ${m.code}: it does within seconds, and you hear how it went (kind="meeting_admit_done").`
+        } catch (err) {
+          if (err instanceof MeetingError) throw new ToolError(err.message)
+          throw err
+        }
+      })
+    }
+    case 'meeting_present': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      const stop = a.stop === true
+      const target = str(a, 'url', false) ?? str(a, 'path', false)
+      if (!stop && !target) throw new ToolError('give url (a web page) or path (a file on this machine), or stop: true')
+      const { m, req } = await hub.enqueue(() => {
+        try {
+          return presentInMeeting(hub, thread.id, stop ? null : target!)
+        } catch (err) {
+          if (err instanceof MeetingError) throw new ToolError(err.message)
+          throw err
+        }
+      })
+      // Wait for the capture, so the router sees what the meeting now sees.
+      const o = await waitForCapture(m.code, 'present', req.id, 40_000)
+      if (!o) return `asked the capture browser to ${req.url ? `present ${req.url}` : 'stop presenting'}; it hasn't said yet (you hear if it fails, kind="meeting_present_done").`
+      if (!o.ok) throw new ToolError(`couldn't ${req.url ? `present ${req.url}` : 'stop presenting'}: ${o.why}`)
+      return req.url ? `Presenting in meeting ${m.code}. ${viewText(o.view)}\nScroll, find, click or type there with meeting_page.` : `Stopped presenting in meeting ${m.code}.`
+    }
+    case 'meeting_page': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      const scroll = str(a, 'scroll', false)
+      if (scroll !== undefined && !['down', 'up', 'top', 'bottom'].includes(scroll)) throw new ToolError('scroll: down, up, top or bottom')
+      const act: PageAct = {
+        ...(scroll ? { scroll: scroll as PageAct['scroll'] } : {}),
+        ...(str(a, 'find', false) ? { find: str(a, 'find', false)!.slice(0, 200) } : {}),
+        ...(str(a, 'click', false) ? { click: str(a, 'click', false)!.slice(0, 200) } : {}),
+        ...(typeof a.type === 'string' ? { type: a.type.slice(0, 2000) } : {}),
+        ...(str(a, 'into', false) ? { into: str(a, 'into', false)!.slice(0, 200) } : {}),
+        ...(a.enter === true ? { enter: true } : {}),
+        ...(a.back === true ? { back: true } : {}),
+      }
+      const { m, req } = await hub.enqueue(() => {
+        try {
+          return actOnPage(hub, thread.id, act)
+        } catch (err) {
+          if (err instanceof MeetingError) throw new ToolError(err.message)
+          throw err
+        }
+      })
+      const o = await waitForCapture(m.code, 'page', req.id, 30_000)
+      if (!o) return "the capture browser hasn't done it yet; call meeting_page again in a moment to see the screen."
+      return `${o.ok ? 'Done.' : `Not done: ${o.why}.`} ${viewText(o.view)}`
+    }
+    case 'leave_meeting': {
+      if (role !== 'router') throw new ToolError('routers only')
+      const thread = threadFor(hub, key, a)
+      return hub.enqueue(async () => {
+        const m = liveMeetingOf(hub, thread.id)
+        if (!m) throw new ToolError('this thread is in no live meeting')
+        await endMeeting(hub, m.code, 'left from the thread (leave_meeting)')
+        return `left meeting ${m.code}: its transcript (${m.file}) is closed. You get kind="meeting_ended" next: summarize the meeting then.`
+      })
+    }
     case 'schedule':
       return scheduleTool(hub, key, {
         schedule: str(a, 'schedule')!,
