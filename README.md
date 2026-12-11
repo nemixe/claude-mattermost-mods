@@ -575,6 +575,15 @@ A router or worker can ask another workspace, through that workspace's router:
   a bot). With `personalWorkspaces: false` in `config.json`, `send_dm` DMs the owner
   directly from the bot, with the router's text as it is (no header), and their replies
   in that DM thread go back to the router.
+- `send_dm(user, text, purpose: "message")` passes a message on ("tell Budi the demo
+  moved to 3pm"): no agent in between, the router's text is posted in their DM as it
+  is, written as the post they read ("Ami from the standup meeting says: halo! 👋").
+  A reply there comes back to the router (`dm_reply`).
+- **Relays read like a colleague, not like plumbing.** Whoever asks is named the way a
+  person would name them (`@bob in ~deploys`, "someone in Google Meet meeting
+  abc-defg-hij"), and the agent that asks or answers is told never to mention
+  workspaces, routers, sessions, threads or the hub, nor to add "on your behalf" or
+  "nothing to answer" lines.
 - `list_workspaces` shows the other workspaces, which of them take requests, and the
   session's open requests, DMs and private questions.
 

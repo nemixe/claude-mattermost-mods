@@ -96,10 +96,15 @@ export function workspaceTitle(hub: Hub, name: string): string {
  * message of the thread, which may be a DM.
  */
 async function asker(hub: Hub, key: string, home?: ThreadRow): Promise<string> {
-  if (key.startsWith('w-')) return `its worker "${hub.label(key)}"`
+  // Said the way a person would put it: who, and where they are. Never the hub's mechanics.
   const person = home ? hub.store.latestSender(home.routerKey) : undefined
   const name = person ? safeName(await hub.mm.username(person).catch(() => '')) : undefined
-  return `the router of one of its threads${name ? `, for @${name}` : ''}`
+  const meeting = hub.store.meetingSession(key)
+  if (meeting) return `someone in Google Meet meeting ${meeting.code}${name ? ` (joined from a conversation with @${name})` : ''}`
+  const ch = home ? await hub.mm.channel(home.channelId).catch(() => undefined) : undefined
+  const where = ch ? ` in ${channelName(ch)}` : ''
+  if (key.startsWith('w-')) return `the assistant working on "${hub.label(key)}"${name ? ` for @${name}` : ''}${where}`
+  return `${name ? `@${name}` : 'someone'}${where}`
 }
 
 function checkText(text: string): string {
@@ -208,7 +213,7 @@ export async function messageWorkspace(hub: Hub, key: string, a: { workspace?: s
     const t = hub.store.thread(draft)!
     log('links', `${key} (${mine}) asked workspace ${target.name}: router ${rkey} on ${draft}`)
     await hub.deliver(rkey, [
-      `[Request from ${title} — ${from}. Not a person: a Claude session working for that workspace, and nothing of it is posted. Handle it like a person's request: answer yourself when reading is enough, delegate work that changes things. Your first reply opens this thread as a new post in ${ch ? channelName(ch) : 'your channel'}: write it for the people there, in your own words (what is asked, by whom, and your answer or next step), not a copy of this message. Everything you post in this thread goes back to the asker. Never share secrets (keys, tokens, passwords).]`,
+      `[Request from ${title} — ${from}. Not a person: a Claude session working for that workspace, and nothing of it is posted. Handle it like a person's request: answer yourself when reading is enough, delegate work that changes things. Your first reply opens this thread as a new post in ${ch ? channelName(ch) : 'your channel'}: write it for the people there, in your own words (what is asked, by whom, and your answer or next step), not a copy of this message, and the way a colleague would: never mention routers, sessions or the hub. Everything you post in this thread goes back to the asker. Never share secrets (keys, tokens, passwords).]`,
       '',
       text,
     ].join('\n'), requestMeta(t, mine, from))
@@ -233,8 +238,11 @@ function requestMeta(t: ThreadRow, from: string, fromSession: string): Record<st
   }
 }
 
-/** send_dm (routers only): a private question to a person, through their own agent; or more on one the session asked. */
-export async function sendDM(hub: Hub, key: string, a: { user?: string; text: string; threadId?: string }): Promise<string> {
+/**
+ * send_dm (routers only): a private question to a person, through their own agent; a
+ * message to pass on (posted in their DM as written); or more on one the session sent.
+ */
+export async function sendDM(hub: Hub, key: string, a: { user?: string; text: string; threadId?: string; message?: boolean }): Promise<string> {
   if (!key.startsWith('r-')) throw new ToolError("only routers ask people privately: report the question to your thread's router (reply), which can ask them")
   const text = checkText(a.text)
   const mine = workspaceOf(hub, key)
@@ -253,7 +261,8 @@ export async function sendDM(hub: Hub, key: string, a: { user?: string; text: st
   const owner = await ownerNamed(hub, a.user)
   checkRate(hub, key)
   const home = homeThread(hub, key)
-  if (hub.cfg.personalWorkspaces) {
+  // A message to pass on needs no agent in between: it is posted as written.
+  if (hub.cfg.personalWorkspaces && !a.message) {
     let target: Workspace
     try {
       target = await hub.personalWorkspace(owner.id)
@@ -272,7 +281,7 @@ export async function sendDM(hub: Hub, key: string, a: { user?: string; text: st
     // Catch-up after a reconnect should look in this DM from here on.
     if (!hub.store.get(`seen:${ch.id}`)) hub.store.set(`seen:${ch.id}`, String(root.create_at))
     log('links', `${key} (${mine}) DMed @${owner.name}: thread ${root.id}`)
-    return `sent to @${owner.name} (DM thread_id ${root.id}). Their reply in that thread comes back to you as a new message; continue with send_dm(thread_id="${root.id}", text=…).`
+    return `sent to @${owner.name} (DM thread_id ${root.id}). If they reply in that thread it comes back to you as a new message (kind="dm_reply"); continue with send_dm(thread_id="${root.id}", text=…).`
   })
 }
 
@@ -297,7 +306,7 @@ async function askPrivately(hub: Hub, key: string, mine: string, home: ThreadRow
     const t = hub.store.thread(draft)!
     log('links', `${key} (${mine}) asks @${person.name} privately through ${target.name}: router ${rkey}`)
     await hub.deliver(rkey, [
-      `[Private question from ${title} — ${from}. Not a person: a Claude session, which can't see this DM. Ask @${person.name}, the person this DM is with, what it needs: in your own words and their language, saying who asks and why, and ask them to answer in this thread (your first reply opens it). When they have answered, send back what was asked with answer_request: only that reaches ${title}, so leave out anything they didn't mean to share. If they decline or don't know, send that back. Never share secrets (keys, tokens, passwords).]`,
+      `[A private question for @${person.name} from ${from} (relayed by an assistant of ${title}, which can't see this DM). Ask them in your own words and their language, the way a colleague would pass a question on: who wants to know, named as a person would name them, and what they need. Never mention workspaces, routers, sessions, threads or the hub, and don't add "on your behalf", "nothing to answer" or offers to forward things: just the question, short. Your first reply opens this thread; their answer here is what you send back with answer_request (only that reaches the asker, so leave out anything they didn't mean to share). If they decline or don't know, send that back. Never share secrets (keys, tokens, passwords).]`,
       '',
       text,
     ].join('\n'), privateMeta(t, mine, from))
@@ -313,7 +322,7 @@ async function askAgain(hub: Hub, key: string, mine: string, l: LinkRow, text: s
     const t = hub.store.thread(l.threadId)
     if (!t) throw new ToolError('that private question is gone')
     hub.store.bumpLink(l.threadId)
-    await hub.deliver(t.routerKey, `[Follow-up from ${workspaceTitle(hub, mine)} (${from}) on its private question — not a person, and it can't see this DM. Ask @${person} with reply if it needs them, then send back what was asked with answer_request.]\n\n${text}`, privateMeta(t, mine, from))
+    await hub.deliver(t.routerKey, `[More from ${from} on the private question (relayed by an assistant of ${workspaceTitle(hub, mine)}, which can't see this DM). Ask @${person} with reply only if it needs them, the way a colleague would, never mentioning workspaces, routers or the hub; then send back what was asked with answer_request.]\n\n${text}`, privateMeta(t, mine, from))
     return `sent to @${person}'s own agent (thread ${l.threadId}). Its answer comes back to you as a new message.`
   })
 }

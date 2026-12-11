@@ -976,8 +976,9 @@ describe('cross-workspace requests and DMs', () => {
     const t = hub.store.thread(draft)!
     expect(t).toMatchObject({ channelId: 'CB', workspace: 'bee', label: 'request from workspace demo' })
     const rb = await connect(hub, tmux, t.routerKey, 2)
-    expect(rb.got[0]!.meta).toMatchObject({ kind: 'workspace_request', from_workspace: 'demo', from_session: 'its worker "Fixer"', thread_id: draft, chat_id: 'CB', workspace: 'bee' })
-    expect(rb.got[0]!.content).toContain('[Request from workspace demo — its worker "Fixer". Not a person')
+    expect(rb.got[0]!.meta).toMatchObject({ kind: 'workspace_request', from_workspace: 'demo', from_session: expect.stringContaining('the assistant working on "Fixer"'), thread_id: draft, chat_id: 'CB', workspace: 'bee' })
+    expect(rb.got[0]!.content).toContain('[Request from workspace demo — the assistant working on "Fixer"')
+    expect(rb.got[0]!.content).toContain('never mention routers, sessions or the hub')
     expect(rb.got[0]!.content).toContain('Your first reply opens this thread as a new post in ~CB')
     expect(rb.got[0]!.content).toContain('What is the staging DB host?')
 
@@ -1001,7 +1002,7 @@ describe('cross-workspace requests and DMs', () => {
     await handleCall(hub, key, 'message_workspace', { request_id: draft, text: 'And the read replica?' })
     expect(posts.length).toBe(1)
     await until('the follow-up reaches the router', () => rb.got.length === n + 1)
-    expect(rb.got[n]!.content).toContain('[Follow-up from workspace demo (its worker "Fixer") on its request')
+    expect(rb.got[n]!.content).toContain('[Follow-up from workspace demo (the assistant working on "Fixer"')
     expect(rb.got[n]!.content).toContain('And the read replica?')
     expect(hub.store.link('p1')!.messages).toBe(3)
 
@@ -1035,6 +1036,12 @@ describe('cross-workspace requests and DMs', () => {
     // bob (U2) wrote in the asking thread: it asks for him.
     hub.store.insertMessage({ sessionKey: rkey, content: 'Can we deploy today?', meta: { user_id: 'U2', user: 'bob' }, state: 'ended', createdAt: Date.now() })
 
+    // A message to pass on: posted in her DM as written, with no agent in between.
+    const sent = await handleCall(hub, rkey, 'send_dm', { user: 'alice', purpose: 'message', text: 'Bob from the deploy thread says: staging is green 🎉' })
+    expect(sent).toContain('sent to @alice')
+    expect(posts.splice(0)).toEqual([expect.objectContaining({ channel_id: 'D1', message: 'Bob from the deploy thread says: staging is green 🎉' })])
+    expect(hub.store.threads('personal-U1')).toEqual([])
+
     // Routers only: a worker reports the question to its router instead.
     await expect(handleCall(hub, key, 'send_dm', { user: 'alice', text: 'May I deploy?' })).rejects.toThrow('only routers ask people privately')
 
@@ -1050,7 +1057,8 @@ describe('cross-workspace requests and DMs', () => {
     // Her agent gets the question, asks her in the DM (its first reply opens the thread) ...
     const ab = await connect(hub, tmux, t.routerKey, 3)
     expect(ab.got[0]!.meta).toMatchObject({ kind: 'dm_request', from_workspace: 'demo' })
-    expect(ab.got[0]!.content).toContain('[Private question from workspace demo — the router of one of its threads, for @alice. Not a person')
+    expect(ab.got[0]!.content).toContain('[A private question for @alice from @alice in ~C1 (relayed by an assistant of workspace demo')
+    expect(ab.got[0]!.content).toContain('Never mention workspaces, routers, sessions, threads or the hub')
     expect(ab.got[0]!.content).toContain('May I deploy to staging today?')
     await handleCall(hub, t.routerKey, 'reply', { text: 'Hi Alice, the deploy-plan thread in demo asks: may it deploy to staging today?' })
     const root = posts[0]!.id
@@ -1090,7 +1098,7 @@ describe('cross-workspace requests and DMs', () => {
     await handleCall(hub, rkey, 'send_dm', { thread_id: draft, text: 'Which branch?' })
     expect(hub.store.latestSender(rkey)).toBe('U2')
     await until('the follow-up reaches her agent', () => ab.got.length === 3)
-    expect(ab.got[2]!.content).toContain('[Follow-up from workspace demo (the router of one of its threads, for @alice) on its private question')
+    expect(ab.got[2]!.content).toContain('[More from @alice in ~C1 on the private question')
     // answer_request only answers a private question.
     await expect(handleCall(hub, rkey, 'answer_request', { text: 'x' })).rejects.toThrow('no private question')
   }, T)

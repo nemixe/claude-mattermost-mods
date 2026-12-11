@@ -406,7 +406,7 @@ async function callTool(hub: Hub, key: string, tool: string, a: Args): Promise<s
         threadId: str(a, 'thread_id', false),
       })
     case 'send_dm':
-      return sendDM(hub, key, { user: str(a, 'user', false), text: str(a, 'text')!, threadId: str(a, 'thread_id', false) })
+      return sendDM(hub, key, { user: str(a, 'user', false), text: str(a, 'text')!, threadId: str(a, 'thread_id', false), message: a.purpose === 'message' })
     case 'new_thread':
       return newThread(hub, key, { text: str(a, 'text')!, messageId: str(a, 'message_id')!, channel: str(a, 'channel', false) })
     case 'add_repo':

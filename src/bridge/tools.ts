@@ -190,10 +190,11 @@ export function toolsFor(role: Role, reports: Reports = 'router', direct = false
       },
       {
         name: 'send_dm',
-        description: "Ask a person privately (a hub owner, by username): for a decision or information you need from them away from your thread. Use sparingly — your thread is the normal place to ask. The hub hands your question to that person's own agent, which asks them in a DM and sends their answer back to you as a new message (kind=\"dm_reply\"); you never see the DM itself. Write what you need and why, self-contained: it may be posted to them as it is, so say who asks. Pass thread_id (instead of user) to ask more on a question you sent.",
+        description: "Reach a person privately in a DM (a hub owner, by username). purpose \"message\": pass a message on when someone asks you to (\"tell Budi the demo moved to 3pm\") — it is posted in their DM exactly as you write it, so write the post they will read, like a person would: who it's from and what they say, in their language (\"Ami from the standup meeting says: halo! 👋\"); never mention workspaces, routers, sessions, threads or the hub, and add no \"nothing to answer\" lines. purpose \"question\" (default): a decision or information you need from them away from your thread (use sparingly — your thread is the normal place to ask); their own agent asks them and sends the answer back to you (kind=\"dm_reply\"). Either way a reply in that DM comes back to you. Pass thread_id (instead of user) to say more in one you sent.",
         inputSchema: obj({
           user: s('Their username, e.g. "alice"'),
-          text: s('What you need from them, and why (Markdown, max 8000 chars)'),
+          purpose: s('"message" (pass something on, posted as written) or "question" (default: ask them through their own agent)'),
+          text: s('The message as they will read it, or what you need from them and why (Markdown, max 8000 chars)'),
           thread_id: s('Ask more on a private question you sent'),
         }, ['text']),
       },
