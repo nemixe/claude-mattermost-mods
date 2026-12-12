@@ -294,7 +294,7 @@ export async function endMeeting(hub: MeetingHub, code: string, reason: string, 
     return m
   }
   const after = lastRouterPost(hub, t, meetingKey(m, t))
-  const { id } = await hub.deliver(meetingKey(m, t), endedText(m), meta(t, m, 'meeting_ended', 'meeting', now), { effort: { job: 'Summarize a whole meeting from its transcript' } })
+  const { id } = await hub.deliver(meetingKey(m, t), endedText(m, threadNote(hub, t)), meta(t, m, 'meeting_ended', 'meeting', now), { effort: { job: 'Summarize a whole meeting from its transcript' } })
   m.summary = { inboxId: id, askedAt: now, asks: 1, after }
   save(hub, m)
   return m
@@ -326,8 +326,8 @@ export async function checkSummaries(hub: MeetingHub, now = Date.now()): Promise
       continue
     }
     const { id } = await hub.deliver(meetingKey(m, t), [
-      `[Meeting ${m.code} ended (${m.endReason}), and no summary of it was posted in this thread: people read only this thread, not your terminal.`,
-      `Read its transcript, ${m.file}, and post the summary now with reply: what it was about, decisions, action items, open questions, and where the transcript is. If nothing in it is worth summarizing, say that in one line.]`,
+      `[Meeting ${m.code} ended (${m.endReason}), and no summary of it was posted in the thread it was joined from, ${threadNote(hub, t)}: people read only that thread, not your terminal.`,
+      `Read its transcript, ${m.file}, and post the summary there now with reply (it posts in that thread): what it was about, decisions, action items, open questions, and where the transcript is. If nothing in it is worth summarizing, say that in one line.]`,
     ].join(' '), meta(t, m, 'meeting_ended', 'meeting', now), { effort: { job: 'Summarize a whole meeting from its transcript' } })
     save(hub, { ...m, summary: { ...s, inboxId: id, askedAt: now, asks: s.asks + 1 } })
     log('meeting', `${m.code}: no summary in thread ${t.id} after the turn that read the request: asked again`)
@@ -340,9 +340,14 @@ function meta(t: ThreadRow, m: MeetingRow, kind: string, user: string, at: numbe
   return { chat_id: t.channelId, thread_id: t.id, user: safeName(user) ?? 'meeting', kind, meeting: m.code, workspace: t.workspace, ts: new Date(at).toISOString() }
 }
 
-function endedText(m: MeetingRow): string {
+/** The thread a meeting was joined from, as its summary request names it: where the summary goes. */
+function threadNote(hub: Pick<MeetingHub, 'permalink'>, t: ThreadRow): string {
+  return `Mattermost thread ${hub.permalink(t.id)} (thread_id ${t.id})`
+}
+
+function endedText(m: MeetingRow, where: string): string {
   if (!m.lines) {
-    return `[Meeting ${m.code} (Google Meet), joined from this thread, ended: ${m.endReason}. No captions reached the hub, so there is nothing to summarize (were captions on, and the capture extension running in the meeting?). Not a person: the hub sends this when a meeting ends. Say so in one short reply.]`
+    return `[Meeting ${m.code} (Google Meet) ended: ${m.endReason}. It was joined from ${where}. No captions reached the hub, so there is nothing to summarize (were captions on, and the capture extension running in the meeting?). Not a person: the hub sends this when a meeting ends. Say so in one short reply in that thread (reply posts there).]`
   }
   const ran = m.firstLineAt && m.lastLineAt ? fmtAge(m.lastLineAt - m.firstLineAt) : 'a short while'
   let size = ''
@@ -350,9 +355,9 @@ function endedText(m: MeetingRow): string {
     size = `, ${Math.ceil(statSync(m.file).size / 1024)} KB`
   } catch {}
   return [
-    `[Meeting ${m.code} (Google Meet), joined from this thread, ended: ${m.endReason}. It ran ${ran} (first caption to last): ${m.lines} lines from ${m.speakers.join(', ') || 'unknown speakers'}.`,
+    `[Meeting ${m.code} (Google Meet) ended: ${m.endReason}. It was joined from ${where}, and its summary goes there. It ran ${ran} (first caption to last): ${m.lines} lines from ${m.speakers.join(', ') || 'unknown speakers'}.`,
     `Not a person: the hub sends this when a meeting ends. Its whole transcript is ${m.file}${size}: read all of it (in parts, with offset and limit, when it is long), not only the lines you were handed during the meeting.`,
-    'Then post one summary of the whole meeting in this thread with reply, in the language the meeting was held in: what it was about, the decisions, action items (who, what, by when, when said), and open questions. Keep it skimmable. Captions mishear names and words: write what was clearly said, and nothing that wasn\'t. End with where the full transcript is kept.]',
+    'Then post one summary of the whole meeting in that thread with reply (it posts there, not in the meeting\'s chat), in the language the meeting was held in: what it was about, the decisions, action items (who, what, by when, when said), and open questions. Keep it skimmable. Captions mishear names and words: write what was clearly said, and nothing that wasn\'t. End with where the full transcript is kept.]',
   ].join(' ')
 }
 

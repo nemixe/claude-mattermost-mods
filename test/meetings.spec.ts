@@ -168,7 +168,8 @@ describe('the end', () => {
     expect(d.meta).toMatchObject({ kind: 'meeting_ended', thread_id: 'T1' })
     expect(d.content).toContain('2 lines from Ana, Budi')
     expect(d.content).toContain(`Its whole transcript is ${m.file}`)
-    expect(d.content).toContain('post one summary of the whole meeting in this thread')
+    expect(d.content).toContain('It was joined from Mattermost thread http://mm/pl/T1 (thread_id T1), and its summary goes there')
+    expect(d.content).toContain('post one summary of the whole meeting in that thread with reply (it posts there')
     // Ended: further lines are refused, ending again does nothing, and the thread may join again.
     await expect(addLines(hub, 'abc-defg-hij', { user: 'a', text: 'x' })).rejects.toThrow('no live meeting')
     await endMeeting(hub, 'abc-defg-hij', 'again')
@@ -301,7 +302,8 @@ describe('the summary reaches the thread the meeting started from', () => {
     expect(await checkSummaries(hub, t0 + 7 * 60_000)).toBe(1)
     const again = delivered.at(-1)!
     expect(again.meta).toMatchObject({ kind: 'meeting_ended', thread_id: 'T1' })
-    expect(again.content).toContain('no summary of it was posted in this thread')
+    expect(again.content).toContain('no summary of it was posted in the thread it was joined from, Mattermost thread http://mm/pl/T1 (thread_id T1)')
+    expect(again.content).toContain('post the summary there now with reply')
     expect(getMeeting(hub, 'abc-defg-hij')!.summary).toMatchObject({ asks: 2, inboxId: delivered.length })
     expect(await checkSummaries(hub, t0 + 8 * 60_000)).toBe(0) // the reminder isn't read yet
     inbox.set(delivered.length, 'ended')
