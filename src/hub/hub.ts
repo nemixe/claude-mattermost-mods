@@ -17,6 +17,7 @@ import { AccessStore, issuePairingCode, ownerNeedsBotCheck, pruneExpired } from 
 import { authStatusInTmux, type AuthStatus } from './authcheck'
 import { BackgroundTasks, type BackgroundTask } from './background'
 import type { HubConfig } from './config'
+import { codexBusy, codexDriverArgv, codexFiles, writeCodexSpec } from './codex'
 import { DecideApi } from './decideapi'
 import { meetingNote, meetingRoutes, meetingSessionNote, sweepMeetings } from './meetings'
 import { loadConfig } from './config'
@@ -117,6 +118,8 @@ export type HubDeps = {
   mm: Mattermost
   tmux: Tmux
   claudeBin: string
+  /** The codex CLI, when there is one (Codex sessions can't start without it). */
+  codexBin?: string
   bunBin: string
   version: string
   cliPath: string
@@ -293,7 +296,7 @@ export class Hub {
    */
   backgroundOf(key: string): BackgroundTask[] {
     const row = this.store.session(key)
-    if (!row || !isLive(row.status) || !row.sessionId) return []
+    if (!row || !isLive(row.status) || !row.sessionId || row.agent) return [] // background work is read from Claude Code's transcript
     const l = this.liveOf(key)
     // A session adopted after a hub restart: when its process started, and the config dir its provider runs with.
     l.background ??= new BackgroundTasks(l.spawnedAt || Number(this.store.get(`spawned:${key}`) ?? 0))
@@ -528,6 +531,7 @@ export class Hub {
     let moved = 0
     for (const s of this.store.sessions()) {
       if (s.status !== 'idle' && s.status !== 'busy') continue
+      if (s.agent) continue // Codex runs on its own login, not on the workspace's providers
       if (this.liveOf(s.key).starting || this.restartPending(s.key)) continue
       const w = this.ws(s.workspace)
       if (!w || w.unreadable) continue // which chain is its own isn't known
@@ -561,7 +565,7 @@ export class Hub {
     const fault = providerFault(kind, attempt)
     const row = this.store.session(key)
     const w = row ? this.ws(row.workspace) : undefined
-    if (!fault || !w) return false
+    if (!fault || !w || row?.agent) return false
     const from = this.providerOf(key)
     const before = this.activeProvider(w).name
     this.providerFailed(from, fault, what, error)
@@ -611,7 +615,7 @@ export class Hub {
     const solo = eff.threadMode === 'solo'
     this.store.insertSession({
       key, role: 'router', workspace: o.workspace.name, sessionId: randomUUID(), status: 'stopped', pinned: false,
-      model: solo ? eff.workerModel : eff.routerModel, cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0,
+      ...this.runsOn(o.workspace, 'router', solo), cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0,
       ...(solo ? { solo: true } : {}),
     })
     this.store.insertThread({ id: o.threadId, channelId: o.channelId, workspace: o.workspace.name, routerKey: key, label: o.label, cursor: 0, createdAt: now })
@@ -627,26 +631,26 @@ export class Hub {
   createMeetingSession(o: { threadId: string; workspace: Workspace; code: string }): string {
     const key = `r-${shortId(8)}`
     const now = Date.now()
-    const eff = effective(this.cfg, o.workspace)
     this.store.insertSession({
       key, role: 'router', workspace: o.workspace.name, sessionId: randomUUID(), status: 'stopped', pinned: false,
-      model: eff.workerModel, cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0, solo: true,
+      ...this.runsOn(o.workspace, 'router', true), cwd: o.workspace.dir, createdAt: now, lastActiveAt: now, turns: 0, solo: true,
     })
     this.store.set(`meetsess:${key}`, JSON.stringify({ code: o.code, threadId: o.threadId }))
     this.status.changed()
     return key
   }
 
-  /** `direct`: a direct session (store.ts WorkerRow.direct), in the workspace folder itself. */
+  /**
+   * `direct`: a direct session (store.ts WorkerRow.direct), in the workspace folder itself.
+   */
   createWorker(o: { workspace: Workspace; title: string; summary: string; direct?: boolean }): string {
     const key = `w-${shortId(8)}`
     const now = Date.now()
-    const eff = effective(this.cfg, o.workspace)
     const cwd = o.direct ? o.workspace.dir : workerDir(o.workspace, key)
     mkdirSync(cwd, { recursive: true })
     this.store.insertSession({
       key, role: 'worker', workspace: o.workspace.name, sessionId: randomUUID(), status: 'stopped', pinned: false,
-      model: eff.workerModel, cwd, createdAt: now, lastActiveAt: now, turns: 0,
+      ...this.runsOn(o.workspace, 'worker', false), cwd, createdAt: now, lastActiveAt: now, turns: 0,
     })
     this.store.insertWorker({
       key, workspace: o.workspace.name, title: o.title.slice(0, 60), summary: o.summary.slice(0, 300), threads: [], repos: {},
@@ -654,6 +658,35 @@ export class Hub {
     })
     this.status.changed()
     return key
+  }
+
+  /**
+   * What a session runs, and on which model: every session of a workspace runs its agent
+   * (effective().agent). On Codex they all use codexModel; on Claude Code a router uses
+   * routerModel, the rest (workers, solo thread and meeting sessions) workerModel.
+   */
+  runsOn(w: Workspace, role: Role, solo: boolean): { model: string; agent?: 'codex' } {
+    const eff = effective(this.cfg, w)
+    if (eff.agent === 'codex') return { model: eff.codexModel ?? 'codex', agent: 'codex' }
+    return { model: role === 'router' && !solo ? eff.routerModel : eff.workerModel }
+  }
+
+  /**
+   * Live sessions that run another agent than their workspace's now (the setting changed):
+   * each restarts on it, after its current turn. Call on the chain.
+   */
+  async rebalanceAgents(): Promise<number> {
+    let n = 0
+    for (const s of this.store.sessions().filter(x => isLive(x.status) && x.status !== 'closing')) {
+      const w = this.ws(s.workspace)
+      if (!w || w.unreadable || (s.agent ?? 'claude') === effective(this.cfg, w).agent) continue
+      log('lifecycle', `${s.key}: moving to ${effective(this.cfg, w).agent} (its workspace's agent)`)
+      // One still starting has had nothing delivered yet: it starts again on the other right away.
+      if (s.status === 'starting' || s.status === 'resuming') await this.restartNow(s.key, 'its agent changed while it started')
+      else if (!(await this.restart(s.key)).ok) continue
+      n++
+    }
+    return n
   }
 
   private liveCount(role: Role): number {
@@ -718,7 +751,7 @@ export class Hub {
 
   /** Spawn the tmux session; dialogs are handled by watchStartup beside the chain. */
   private async startSession(key: string, forceFresh = false): Promise<boolean> {
-    const row = this.store.session(key)!
+    let row = this.store.session(key)!
     const w = this.ws(row.workspace)
     if (!w) {
       log('lifecycle', `${key}: workspace ${row.workspace} is gone`)
@@ -727,6 +760,15 @@ export class Hub {
     }
     if (await this.workspaceBlocked(key)) return false
     this.reloadConfig()
+    // Every session runs its workspace's agent: one made under the other (the setting changed since) starts anew on this one.
+    const runs = this.runsOn(w, row.role, !!row.solo)
+    if ((row.agent ?? 'claude') !== (runs.agent ?? 'claude')) {
+      log('lifecycle', `${key}: runs ${runs.agent ?? 'claude'} now (was ${row.agent ?? 'claude'}): a new conversation`)
+      this.store.patchSession(key, { agent: runs.agent, model: runs.model })
+      row = this.store.session(key)!
+      forceFresh = true
+    }
+    if (row.agent === 'codex') return this.startCodexSession(key, row, w, forceFresh)
     const l = this.liveOf(key)
 
     // The workspace's active provider: the first usable one in its chain that isn't resting.
@@ -795,34 +837,90 @@ export class Hub {
     l.provider = choice.name
     l.configDir = launch.configDir ?? baseConfigDir()
     this.store.set(`provider:${key}`, choice.name)
+    return this.spawnPane(key, row, {
+      argv, folders, plan,
+      env: { ...this.claudeEnv(), CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' },
+      what: `${solo ? 'solo router' : row.role}, ${model}, ${w.name}, provider ${choice.name}${choice.fallback ? ' — fallback' : ''}`,
+    })
+  }
+
+  /**
+   * A Codex worker: its pane runs the Codex driver (src/codex/driver.ts), which runs
+   * `codex app-server` and is the session's connection to the hub. Codex runs on its own
+   * login (`codex login`), not on the workspace's Claude providers. Call on the chain.
+   */
+  private async startCodexSession(key: string, row: SessionRow, w: Workspace, forceFresh: boolean): Promise<boolean> {
+    const codexBin = this.cfg.codexBin ?? this.deps.codexBin
+    if (!codexBin) {
+      log('lifecycle', `${key}: no codex CLI (PATH, or codexBin in config.json)`)
+      this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
+      const msg = `⚠️ **${this.label(key)}** can't start: it runs Codex and the hub found no \`codex\` CLI. An owner can install it (or set \`codexBin\` in the hub's config.json), then \`!wake ${key}\`.`
+      for (const t of this.threadsNeeding(key)) await this.notice(t, msg)
+      return false
+    }
+    const eff = effective(this.cfg, w)
+    const worker = this.store.worker(key)
+    const title = worker?.title ?? key
+    const solo = row.role === 'router' && !!row.solo
+    // A router reads and posts: a read-only sandbox, at routerArgs' effort (low).
+    const readOnly = row.role === 'router' && !solo
+    // A Codex thread to resume once a turn ran: its id came back with SessionStart (applyHook keeps it as sessionId).
+    const plan = !forceFresh && row.turns > 0
+      ? { mode: 'resume' as const, sessionId: row.sessionId }
+      : { mode: 'fresh' as const, sessionId: row.sessionId, lostContext: forceFresh && row.turns > 0 }
+    if (plan.mode === 'fresh' && row.turns > 0) this.store.patchSession(key, { turns: 0 })
+    for (const d of [join(w.dir, 'inbox'), join(w.dir, 'knowledge'), row.cwd]) mkdirSync(d, { recursive: true })
+    const { specFile } = writeCodexSpec({
+      paths: this.p, key, role: row.role, workspace: w, cwd: row.cwd, codexBin, bunBin: this.deps.bunBin, root: ROOT,
+      prompt: solo ? soloPrompt(w.name, personalityOf(this.cfg, w)?.text, key) : readOnly ? routerPrompt(w.name, personalityOf(this.cfg, w)?.text) : worker?.direct ? directPrompt(w.name, title, key) : workerPrompt(w.name, title, key),
+      permissionMode: eff.workerPermissionMode,
+      reports: this.cfg.workerReports,
+      ...(worker?.direct ? { direct: true } : {}),
+      ...(solo ? { solo: true } : {}),
+      ...(readOnly ? { readOnly: true, defaultEffort: effortArg(this.cfg.routerArgs) ?? 'low' } : {}),
+      ...(eff.codexModel ? { model: eff.codexModel } : {}),
+      ...(plan.mode === 'resume' ? { resumeThread: row.sessionId } : {}),
+    })
+    const l = this.liveOf(key)
+    l.provider = 'codex'
+    this.store.set(`provider:${key}`, 'codex')
+    return this.spawnPane(key, row, {
+      argv: codexDriverArgv({ bunBin: this.deps.bunBin, root: ROOT, specFile }), folders: [], plan,
+      env: this.claudeEnv(),
+      what: `${solo ? 'solo router' : row.role}, codex${eff.codexModel ? ` ${eff.codexModel}` : ''}, ${w.name}`,
+    })
+  }
+
+  /** Start the session's pane (tmux) with `argv`; watchStartup takes it from there. Call on the chain. */
+  private async spawnPane(key: string, row: SessionRow, o: { argv: string[]; env: Record<string, string>; folders: string[]; plan: { mode: 'resume' | 'fresh'; lostContext?: boolean }; what: string }): Promise<boolean> {
+    const l = this.liveOf(key)
     l.spawnId = shortId(6)
     const env: Record<string, string> = {
       MMHUB_SESSION_KEY: key,
       MMHUB_SPAWN: l.spawnId,
       MMHUB_ROLE: row.role,
       MMHUB_STATE_DIR: this.p.dir,
-      ...this.claudeEnv(),
-      CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1',
+      ...o.env,
     }
-
+    const resume = o.plan.mode === 'resume'
     l.starting = true
     l.ready = false
     l.helloAt = 0
     l.spawnedAt = Date.now()
     l.background = new BackgroundTasks(l.spawnedAt)
     this.store.set(`spawned:${key}`, String(l.spawnedAt))
-    l.startFlag = plan.mode === 'resume' ? 'resumed' : plan.lostContext ? 'fresh' : 'spawned'
-    this.patch(key, { status: plan.mode === 'resume' ? 'resuming' : 'starting', closedAt: undefined, closeReason: undefined, lastActiveAt: Date.now() })
+    l.startFlag = resume ? 'resumed' : o.plan.lostContext ? 'fresh' : 'spawned'
+    this.patch(key, { status: resume ? 'resuming' : 'starting', closedAt: undefined, closeReason: undefined, lastActiveAt: Date.now() })
     try {
-      await this.tmux.newSession({ name: tmuxName(key), cwd: row.cwd, argv, env })
+      await this.tmux.newSession({ name: tmuxName(key), cwd: row.cwd, argv: o.argv, env })
     } catch (err) {
       l.starting = false
       log('lifecycle', `${key}: ${errMsg(err)}`)
       this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
       return false
     }
-    log('lifecycle', `${key}: ${plan.mode === 'resume' ? 'resuming' : 'starting'} (${solo ? 'solo router' : row.role}, ${model}, ${w.name}, provider ${choice.name}${choice.fallback ? ' — fallback' : ''})`)
-    void this.watchStartup(key, plan.mode === 'resume', folders)
+    log('lifecycle', `${key}: ${resume ? 'resuming' : 'starting'} (${o.what})`)
+    void this.watchStartup(key, resume, o.folders)
     return true
   }
 
@@ -831,19 +929,22 @@ export class Hub {
     const l = this.liveOf(key)
     const name = tmuxName(key)
     const since = l.spawnedAt
+    // A Codex session's driver says hello once Codex runs, and asks nothing on screen: Claude Code's screens don't apply.
+    const codex = this.store.session(key)?.agent === 'codex'
+    const screenProblem = codex ? () => undefined : startupProblem
     // No "resuming…" post: "typing…" shows once the session runs (keepTyping).
     let outcome = await shepherd(this.tmux, name, () => l.helloAt >= since, {
       folders,
       onDialog: d => log('lifecycle', `${key}: answered startup dialog "${d.name}"${d.folder ? ` (${d.folder})` : ''}`),
-      problem: startupProblem,
+      problem: screenProblem,
     })
     let problem: ReturnType<typeof startupProblem>
     if (outcome === 'ready') {
-      await waitForCalm(this.tmux, name)
+      if (!codex) await waitForCalm(this.tmux, name)
       await Bun.sleep(800)
       // The bridge connects even where Claude Code drops channel messages (third-party
       // providers, org policy) or wants a sign-in first: the screen tells.
-      problem = startupProblem(await this.tmux.capture(name))
+      problem = screenProblem(await this.tmux.capture(name))
       if (!problem) {
         await this.enqueue(async () => {
           l.starting = false
@@ -855,7 +956,9 @@ export class Hub {
       outcome = 'problem'
     }
     const screen = await this.tmux.capture(name)
-    problem ??= startupProblem(screen)
+    problem ??= screenProblem(screen)
+    // The driver leaves why it couldn't start (codex missing, not signed in, …): its pane is gone by then.
+    const codexWhy = codex ? this.codexError(key) : undefined
     const asked = askedFolder(screen)
     if (asked) log('lifecycle', `${key}: it asks to add ${asked}; this launch passed ${folders.join(', ') || 'no folders'}`)
     log('lifecycle', `${key}: startup ${outcome}${problem ? ` (${problem.reason})` : ''}\n${redact(screen.split('\n').filter(Boolean).slice(-15).join('\n'))}`)
@@ -871,7 +974,7 @@ export class Hub {
         if (await this.startSession(key, true)) return
       }
       this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
-      const why = problem ? `on provider \`${this.providerOf(key)}\`: ${problem.reason}` : outcome
+      const why = problem ? `on provider \`${this.providerOf(key)}\`: ${problem.reason}` : codexWhy ? `Codex: ${codexWhy}` : outcome
       const msg = `⚠️ Couldn't start **${this.label(key)}** (${why}), so this is on hold. An owner can retry with \`!wake ${key}\`.`
       for (const t of this.threadsNeeding(key)) await this.notice(t, msg)
     })
@@ -1320,6 +1423,7 @@ export class Hub {
         trigger: t && inDM(this, t.id) ? 'mention' : effective(this.cfg, w).trigger,
         unfollowAfter: this.cfg.unfollowAfter,
         skills: workerSkills(w),
+        agent: effective(this.cfg, w).agent,
       })
     }
     const worker = this.store.worker(key)
@@ -1363,13 +1467,28 @@ export class Hub {
     }
   }
 
+  /** Whether a turn runs: Claude Code's screen says so; a Codex session's driver writes it down. */
+  private async looksBusy(key: string): Promise<boolean> {
+    if (this.store.session(key)?.agent === 'codex') return codexBusy(codexFiles(sessionFiles(this.p, key)).state)
+    return looksBusy(await this.tmux.capture(tmuxName(key)))
+  }
+
+  /** Why a Codex session's driver couldn't start, if it said. */
+  private codexError(key: string): string | undefined {
+    try {
+      return redact(readFileSync(codexFiles(sessionFiles(this.p, key)).error, 'utf8').trim()).slice(0, 300) || undefined
+    } catch {
+      return undefined
+    }
+  }
+
   private async recheckBusy(key: string): Promise<void> {
     const l = this.liveOf(key)
     const failure = l.pendingFailure
     l.pendingFailure = undefined
     const row = this.store.session(key)
     if (!row || row.status !== 'busy') return
-    if (looksBusy(await this.tmux.capture(tmuxName(key)))) return
+    if (await this.looksBusy(key)) return
     await this.turnEnded(key, failure !== undefined, failure)
   }
 
@@ -1389,7 +1508,7 @@ export class Hub {
     else {
       l.failures = 0
       this.store.moveDelivered(key, 'ended')
-      this.providerOk(this.providerOf(key))
+      if (!row.agent) this.providerOk(this.providerOf(key))
     }
     if (row.role === 'worker') this.store.patchWorker(key, { activeTask: undefined })
     this.patch(key, { status: 'idle', busySince: undefined, lastActiveAt: Date.now() })
@@ -1430,6 +1549,7 @@ export class Hub {
       this.store.moveDelivered(key, 'failed')
       l.failures = 0
       const why = kind === 'fatal' ? ' Not retrying automatically — this needs a person.'
+        : kind === 'auth' && this.store.session(key)?.agent === 'codex' ? ' Not retrying automatically — Codex needs signing in again on the hub\'s machine (`codex login`).'
         : kind === 'auth' ? ` Not retrying automatically — provider \`${this.providerOf(key)}\` needs signing in again (check it with \`mmhub provider check ${this.providerOf(key)}\`), or the workspace needs another provider.`
         : attempt > 1 ? ` Gave up after ${attempt} tries.` : ''
       log('lifecycle', `${key}: turn failed (${kind}): ${what}`)
@@ -1443,7 +1563,9 @@ export class Hub {
     // Short blips fix themselves and aren't worth a post; a long wait is.
     const say = noticeForRetry(kind, attempt)
     if (say === 'rate_limit') await this.notice(thread, `⏸ **${label}** is rate-limited (${what}). It carries on by itself; next try in ${fmtAge(delay)}.`)
-    else if (say === 'quota') await this.notice(thread, `⏸ **${label}** is out of usage or credit on provider \`${this.providerOf(key)}\` (${what}), and the workspace has no other provider ready. It carries on by itself; next try in ${fmtAge(delay)}.`)
+    else if (say === 'quota') await this.notice(thread, this.store.session(key)?.agent === 'codex'
+      ? `⏸ **${label}** is out of Codex usage (${what}). It carries on by itself; next try in ${fmtAge(delay)}.`
+      : `⏸ **${label}** is out of usage or credit on provider \`${this.providerOf(key)}\` (${what}), and the workspace has no other provider ready. It carries on by itself; next try in ${fmtAge(delay)}.`)
     else if (say === 'persistent') await this.notice(thread, `⚠️ **${label}** keeps hitting API errors (${what}). Still retrying; next try in ${fmtAge(delay)}.`)
   }
 
@@ -1778,7 +1900,7 @@ export class Hub {
         continue
       }
       if (s.status === 'busy' && s.busySince && now - Math.max(s.busySince, l.lastHookAt) > this.cfg.busyWatchdogMinutes * 60_000) {
-        if (!looksBusy(await this.tmux.capture(name))) {
+        if (!(await this.looksBusy(s.key))) {
           log('lifecycle', `${s.key}: busy for ${fmtAge(now - s.busySince)} without a Stop hook but looks idle — marking idle`)
           await this.turnEnded(s.key, false)
           continue
@@ -2066,3 +2188,10 @@ export class Hub {
 }
 
 export type { WorkerRow }
+
+/** The effort an args list sets (`--effort low`), for a Codex session launched without those args. */
+function effortArg(args: string[]): Effort | undefined {
+  const i = args.indexOf('--effort')
+  const v = i >= 0 ? args[i + 1] : args.find(a => a.startsWith('--effort='))?.slice(9)
+  return isEffort(v) ? v : undefined
+}

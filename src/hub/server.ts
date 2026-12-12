@@ -21,14 +21,14 @@ export function listen(hub: Hub, sockPath: string, control: ControlHandler): net
     const send = (m: HubMsg) => {
       if (!sock.destroyed) sock.write(encode(m))
     }
-    let bridge: { key: string; conn: BridgeConn } | undefined
+    let bridge: { key: string; conn: BridgeConn; toolsOnly: boolean } | undefined
 
     sock.on('data', chunk => {
       for (const m of dec.push(chunk)) void handle(m)
     })
     sock.on('error', () => {})
     sock.on('close', () => {
-      if (bridge) hub.onBridgeGone(bridge.key, bridge.conn)
+      if (bridge && !bridge.toolsOnly) hub.onBridgeGone(bridge.key, bridge.conn)
     })
 
     async function handle(m: ClientMsg): Promise<void> {
@@ -39,8 +39,10 @@ export function listen(hub: Hub, sockPath: string, control: ControlHandler): net
             const row = SESSION_KEY_RE.test(m.key) ? hub.store.session(m.key) : undefined
             if (!row || row.role !== m.role) return send({ t: 'welcome', proto: PROTO, ok: false, reason: `unknown session ${m.key}` })
             const conn: BridgeConn = { send, end: () => sock.end(), role: m.role, pid: m.pid }
-            bridge = { key: m.key, conn }
+            bridge = { key: m.key, conn, toolsOnly: !!m.toolsOnly }
             send({ t: 'welcome', proto: PROTO, ok: true })
+            // A tools-only connection calls tools; messages go to the session's own connection.
+            if (m.toolsOnly) return
             hub.onBridgeHello(m.key, conn)
             log('bridge', `${m.key} connected (pid ${m.pid})`)
             return
@@ -58,7 +60,7 @@ export function listen(hub: Hub, sockPath: string, control: ControlHandler): net
           }
           case 'permission_request': {
             // Workers ask; so does a solo thread session (a router that runs commands itself).
-            if (!bridge || (bridge.conn.role !== 'worker' && !hub.store.session(bridge.key)?.solo)) return
+            if (!bridge || bridge.toolsOnly || (bridge.conn.role !== 'worker' && !hub.store.session(bridge.key)?.solo)) return
             const key = bridge.key
             await hub.enqueue(() => hub.onPermissionRequest(key, m))
             return

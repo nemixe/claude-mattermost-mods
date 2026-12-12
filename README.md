@@ -13,6 +13,8 @@ the official Telegram channel plugin does, but with many sessions:
   [Solo threads](#solo-threads-no-router)). `mmhub usage` compares what each costs.
 - **Workspaces.** Each workspace is a folder with its own `CLAUDE.md`, a `knowledge/`
   folder and several repos. Bind any number of channels to a workspace.
+- **Claude Code or Codex.** `mmhub ws agent <ws> codex` makes all of a workspace's
+  sessions run OpenAI's Codex (see [Codex](#codex-instead-of-claude-code)).
 - **A worker pool per workspace.** Routers pick the worker whose title/summary fits
   (across threads and channels) or create a new one (Opus by default). Each works in its
   own git worktree (`mm/<worker>` branch) and reports to the router, which passes on what
@@ -781,6 +783,65 @@ serve every router thread of their workspace, so the router arm is compared as a
 not thread by thread. Direct sessions (`mmhub session new`) are shown apart. Messages
 older than 7 days may be missing (the hub forgets them at its next start).
 
+## Codex instead of Claude Code
+
+A workspace's sessions can run OpenAI's [Codex](https://github.com/openai/codex) instead of
+Claude Code: all of them, routers, workers, [solo thread sessions](#solo-threads-no-router)
+and meeting sessions alike, on one model.
+
+```bash
+mmhub ws agent <workspace> codex                   # claude | codex | inherit (config.json agent)
+mmhub ws agent <workspace> codex --model <model>   # its model; --model inherit: Codex's own default
+```
+
+- **One agent per workspace.** `"agent": "codex"` in `config.json` sets it for every
+  workspace without its own; `codexModel` is the model every Codex session uses. (On
+  Claude Code, routers keep `routerModel` and the rest `workerModel`.)
+- **Changing it.** Sessions move to the new agent: a live one after its current turn
+  (`mmhub ws agent` reloads the hub; after editing `config.json`, `mmhub reload`), a
+  stopped one when it next starts. Each starts a new conversation, with a note to check
+  what it already did, as after a lost transcript.
+- **Setup.** The `codex` CLI must be installed and signed in on the hub's machine
+  (`codex login`). It was built and tested against Codex 0.177. Codex sessions run on
+  that login, not on the workspace's [providers](#providers-and-fallback), and are never
+  moved between providers. The hub finds `codex` on its `PATH`, or uses `codexBin` in
+  `config.json`.
+- **How it runs.** A Codex session's tmux pane runs the hub's Codex driver
+  (`src/codex/driver.ts`), which runs `codex app-server`. Codex has no channels, so the
+  driver is the session's connection to the hub:
+  - A message starts a turn. One that arrives during a turn joins it.
+  - The end of a turn is reported like Claude Code's Stop hook, so a session that wrote
+    its answer without calling `reply` is sent back once.
+  - A failed turn is retried like an API error.
+  - Approvals arrive in the thread as 🔐 posts.
+  - Each turn runs at the effort the hub set: the router's choice for a worker, the
+    judge's for a solo session, `routerArgs`' `--effort` (low) for a router. `max` maps to
+    Codex's `xhigh`.
+
+  `tmux attach` shows what it does. Typing a line sends it to the session, Ctrl-C stops
+  the running turn and `/exit` ends the session.
+- **What it gets.**
+  - Its role's prompt and the workspace's `CLAUDE.md` as its instructions.
+  - The hub's tools (the `mmhub` MCP server) and the workspace's `.mcp.json` servers.
+  - Its tools run without approval prompts.
+  - Your own `~/.codex` config, plugins and MCP servers load too.
+- **Permissions.** A router runs in Codex's read-only sandbox and never asks. The rest
+  follow `workerPermissionMode`:
+  - `bypassPermissions`: no sandbox and no prompts.
+  - `dontAsk`: sandboxed, never asks.
+  - Anything else: writes only in its worktree, `knowledge/`, `inbox/` and its repos'
+    `.git`, with network access. It asks (🔐) for anything beyond that.
+- **The other-agents check** ([above](#using-it)) runs as a Codex `PreToolUse` hook
+  (`hook.ts`, the same one Claude sessions use). Codex runs launch-time hooks only once
+  they are trusted, so the driver trusts this one in `~/.codex/config.toml` the first time
+  it runs (`hooks.state`). That single entry covers every session.
+- **Resume.** The first launch records Codex's thread id. A restart, wake or crash
+  resumes that thread with its memory. A thread Codex can no longer find starts anew.
+- **Not yet.**
+  - Background work isn't tracked: a Codex session can be closed for idling while
+    something it started still runs.
+  - `mmhub usage` doesn't count Codex sessions.
+
 ## Workspace template
 
 `<workspacesDir>/workspace-template/` (by default `~/claude-workspaces/workspace-template/`)
@@ -805,6 +866,7 @@ mmhub session <stop|wake|pin|unpin> <key> [--json]     # {"ok":bool,"message":st
 mmhub session restart <key|all|workers|routers> [--now] # after the current turn, or right away
 mmhub ws list | create <name> [desc] | bind <ws> <channel-id> | unbind <channel-id> | show <name> | template
 mmhub ws mode <ws> [router|solo|inherit]                # who answers new threads: a router + workers, or one solo session
+mmhub ws agent <ws> [claude|codex|inherit] [--model M]  # what its sessions run: Claude Code or Codex
 mmhub usage [<ws>] [--since 7d] [--until …] [--json]    # tokens and API-price cost, router threads against solo threads
 mmhub repo add <ws> <path|git-url> [--name n] | rm <ws> <name>
 mmhub lookup user <username> | lookup channel <team> <channel>
@@ -840,7 +902,7 @@ the person their own, `personal-<user id>`; false: the "which workspace?" questi
 thread named them: `hermes`, `hermes-agent`, `codex`, `gemini`, `opencode`, `aider`,
 `openclaw`, `cursor-agent`, `qwen`; `[]` allows them all), `cleanupHours` (24: a worker with no work this long cleans up after
 itself, see [Lifecycle](#lifecycle); 0 = never), `busyWatchdogMinutes` (30), `routerAutocompact`, `claudeBin`, `bunBin`,
-`gitBin`, `path`, `tmuxSocket` (`mmhub`), `providers` (`["default"]`),
+`gitBin`, `path`, `tmuxSocket` (`mmhub`), `agent` (`claude`; or `codex`, for every session, see [Codex](#codex-instead-of-claude-code)), `codexModel` (unset: Codex's default), `codexBin`, `providers` (`["default"]`),
 `providerCooldownMinutes` (`{auth:60, quota:60, rate_limit:10, errors:15, channels:360}`),
 `trigger` (`mention`; or `mention-only`, `laya`, `openrouter`, see [above](#answering-without-a-mention-laya)),
 `threadMode` (`router`; or `solo`: no router, see [Solo threads](#solo-threads-no-router)),
@@ -851,7 +913,7 @@ the bot), `openrouter` ([above](#a-hosted-judge-openrouter)), `laya`
 `decideApi` (unset: off; `{port: 8789, judge?}`, see [the decide endpoint](#the-same-judge-for-other-conversations-the-decide-endpoint)),
 `meetings` (`{idleEndMinutes: 15, startWaitMinutes: 60, maxHours: 8, contextLines: 12, capture: "off"}`, plus `egoBrowserBin`, `captionSelectors`, `captureDebug`; see [Live meetings](#live-meetings-google-meet)).
 A workspace's `workspace.json` can override models, permission mode, idle minutes,
-`providers`, `trigger` and `threadMode`, and sets which workspaces may ask it (`acceptFrom`,
+`providers`, `trigger`, `threadMode`, `agent` and `codexModel`, and sets which workspaces may ask it (`acceptFrom`,
 [above](#other-workspaces-and-dms)).
 
 ## Providers and fallback

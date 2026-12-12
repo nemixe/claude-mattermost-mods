@@ -1,5 +1,6 @@
 /** config.json — hub-wide defaults. Edited by /mattermost-hub:configure; re-read on use. */
 
+import { isAgent, type Agent } from '../shared/ipc'
 import { expandHome } from '../shared/paths'
 import { DEFAULT_LAYA, type LayaConfig } from './laya'
 import { DEFAULT_OPENROUTER, type OpenRouterConfig } from './openrouter'
@@ -99,6 +100,15 @@ export type HubConfig = {
   routerArgs: string[]
   workerArgs: string[]
   workerPermissionMode: string
+  /**
+   * The CLI every session runs — routers, workers, solo thread and meeting sessions:
+   * "claude" (Claude Code, default) or "codex" (OpenAI's Codex, driven through its
+   * app-server: src/codex/driver.ts). A session made under the other starts anew on this
+   * one. (Read from `workerAgent` too, its name before.)
+   */
+  agent: Agent
+  /** The model every Codex session uses; unset: Codex's own default (its config.toml). */
+  codexModel?: string
   idleMinutes: IdleMinutes
   maxLiveRouters: number
   maxLiveWorkers: number
@@ -129,6 +139,8 @@ export type HubConfig = {
   /** Minutes without a hook event before a busy worker is flagged. */
   busyWatchdogMinutes: number
   claudeBin?: string
+  /** The codex CLI for Codex sessions; unset: `codex` on PATH. */
+  codexBin?: string
   bunBin?: string
   gitBin?: string
   /** PATH for spawned sessions (recorded from the login shell at configure/install time). */
@@ -186,6 +198,7 @@ export const DEFAULT_CONFIG: HubConfig = {
   routerArgs: ['--effort', 'low'],
   workerArgs: [],
   workerPermissionMode: 'acceptEdits',
+  agent: 'claude',
   idleMinutes: { router: 30, worker: 120 },
   maxLiveRouters: 6,
   maxLiveWorkers: 4,
@@ -217,6 +230,8 @@ export function loadConfig(file: string): HubConfig {
     providers: Array.isArray(raw.providers) ? raw.providers.filter((n): n is string => typeof n === 'string') : undefined,
     trigger: isTrigger(raw.trigger) ? raw.trigger : 'mention',
     threadMode: isThreadMode(raw.threadMode) ? raw.threadMode : DEFAULT_CONFIG.threadMode,
+    agent: isAgent(raw.agent) ? raw.agent : isAgent((raw as { workerAgent?: unknown }).workerAgent) ? (raw as { workerAgent: Agent }).workerAgent : DEFAULT_CONFIG.agent,
+    codexModel: typeof raw.codexModel === 'string' && raw.codexModel.trim() ? raw.codexModel.trim() : undefined,
     unfollowAfter: typeof raw.unfollowAfter === 'number' && raw.unfollowAfter >= 0 ? Math.floor(raw.unfollowAfter) : DEFAULT_CONFIG.unfollowAfter,
     cleanupHours: hours(raw.cleanupHours) ?? DEFAULT_CONFIG.cleanupHours,
     personalWorkspaces: raw.personalWorkspaces !== false,

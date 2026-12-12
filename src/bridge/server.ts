@@ -23,8 +23,13 @@ const REPORTS: Reports = process.env.MMHUB_REPORTS === 'thread' ? 'thread' : 'ro
 const DIRECT = process.env.MMHUB_DIRECT === '1'
 /** A solo thread session: a router that does the work itself, so it runs commands and asks permission like a worker. */
 const SOLO = ROLE === 'router' && process.env.MMHUB_SOLO === '1'
+/**
+ * A Codex session's bridge only serves its tools: Codex has no channels, so its
+ * driver (src/codex/driver.ts) gets the session's messages and relays its prompts.
+ */
+const TOOLS_ONLY = process.env.MMHUB_TOOLS_ONLY === '1'
 /** Its permission prompts go to its thread as 🔐 posts. */
-const ASKS = ROLE === 'worker' || SOLO
+const ASKS = !TOOLS_ONLY && (ROLE === 'worker' || SOLO)
 const SOCK = paths().sock
 
 function log(msg: string): void {
@@ -36,10 +41,12 @@ const mcp = new Server(
   {
     capabilities: {
       tools: {},
-      experimental: {
-        'claude/channel': {},
-        ...(ASKS ? { 'claude/channel/permission': {} } : {}),
-      },
+      ...(TOOLS_ONLY ? {} : {
+        experimental: {
+          'claude/channel': {},
+          ...(ASKS ? { 'claude/channel/permission': {} } : {}),
+        },
+      }),
     },
     instructions: instructionsFor(ROLE, REPORTS, DIRECT, SOLO),
   },
@@ -67,7 +74,7 @@ function connect(delay = 0): void {
     sock = s
     welcomed = false
     s.on('connect', () => {
-      s.write(encode({ t: 'hello', proto: PROTO, role: ROLE, key: KEY, pid: process.pid, claudePid: process.ppid }))
+      s.write(encode({ t: 'hello', proto: PROTO, role: ROLE, key: KEY, pid: process.pid, claudePid: process.ppid, ...(TOOLS_ONLY ? { toolsOnly: true } : {}) }))
     })
     s.on('data', d => {
       for (const m of dec.push(d)) onHub(m)

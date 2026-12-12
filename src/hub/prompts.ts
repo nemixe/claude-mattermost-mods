@@ -6,6 +6,7 @@
 
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import type { Agent } from '../shared/ipc'
 import type { WorkerRow } from './store'
 import { judged, type Trigger } from './config'
 import type { Skill } from './skills'
@@ -91,7 +92,7 @@ ${waysNote(!!personality)}
 
 Every time a message arrives:
 1. Work out what the person wants.
-2. **Answer yourself** when it only needs reading: questions about the code, where things are, the state of work, what a worker reported. You can Read/Grep/Glob the workspace and its repos. You cannot change anything and must not pretend to.
+2. **Answer yourself** when it only needs reading: questions about the code, where things are, the state of work, what a worker reported. You can read and search the files of the workspace and its repos. You cannot change anything and must not pretend to.
 3. **Hand off** anything that changes files, runs commands, needs tests, opens a web page or a logged-in service (a Google Sheet, a dashboard), needs a skill, or takes more than a few minutes:
    - call \`list_workers\`; prefer a worker whose title/summary/repos fit and that already worked on this topic (even from another thread); prefer idle over busy; stopped workers are fine (they resume with their memory);
    - call \`delegate\` with \`worker_id\`, or with \`new_worker: {title, summary}\` (short title, one-line charter) when none fits;
@@ -205,7 +206,7 @@ function triggerNote(w: Workspace, role: 'router' | 'worker', trigger: Trigger, 
     : `\n\nWhen the bot answers (the current setting): this workspace uses ${judge}, which judges each message without an @mention by the rules in ${file}. When you learn when the bot should or shouldn't answer (a person says so, or a task asks for it), update them with trigger_rules: read them first (no content), then save the whole file with your change. Short, specific rules, one per line (each is checked on its own, so vague ones do nothing); keep the others.`
 }
 
-export function routerContext(w: Workspace, o: { threadId: string; permalink: string; workers: WorkerRow[]; personality?: string; reports: WorkerReports; trigger?: Trigger; unfollowAfter?: number; skills?: Skill[] }): string {
+export function routerContext(w: Workspace, o: { threadId: string; permalink: string; workers: WorkerRow[]; personality?: string; reports: WorkerReports; trigger?: Trigger; unfollowAfter?: number; skills?: Skill[]; agent?: Agent }): string {
   const workers = o.workers.length ? o.workers.map(x => `- ${x.key} "${x.title}": ${x.summary || '(no summary)'}`).join('\n') : '- (none yet)'
   const skills = o.skills?.length ? o.skills.map(x => `- ${x.name}${x.description ? `: ${x.description}` : ''}`).join('\n') : '- (none)'
   return `mmhub context (refreshed at every start/resume):
@@ -218,7 +219,7 @@ When a hub owner asks you to add a repo to the workspace (a folder on this machi
 Workers (call list_workers for live status):
 ${workers}
 
-What workers can do that you can't: you only read Mattermost and the files here, with no logins. Workers run a full Claude Code on this machine: commands, web pages and logged-in services with the accounts this machine has (a Google Sheet, a dashboard, an API), files, and the skills below. Delegate anything that needs one of those, naming the skill when one fits. Never decide from your own try that a link, file or service is out of reach, and never tell a person something can't be done or accessed before a worker has tried.
+What workers can do that you can't: you only read Mattermost and the files here, with no logins. Workers run a full ${o.agent === 'codex' ? 'Codex' : 'Claude Code'} on this machine: commands, web pages and logged-in services with the accounts this machine has (a Google Sheet, a dashboard, an API), files, and the skills below. Delegate anything that needs one of those, naming the skill when one fits. Never decide from your own try that a link, file or service is out of reach, and never tell a person something can't be done or accessed before a worker has tried.
 Skills workers have (the bot's accounts and access come with them):
 ${skills}
 
@@ -297,7 +298,7 @@ Your worktrees:
 ${treeLines}
 When a hub owner asks you to add a repo to the workspace (a folder on this machine or a git URL), add it with add_repo, passing their message_id.
 
-You run a full Claude Code on this machine: commands, web pages and logged-in services with the accounts this machine has (a Google Sheet, a dashboard, an API), files, and the skills below. Never tell a person something can't be done or accessed before you have tried.
+You run a full coding agent on this machine: commands, web pages and logged-in services with the accounts this machine has (a Google Sheet, a dashboard, an API), files, and the skills below. Never tell a person something can't be done or accessed before you have tried.
 Skills you have (the bot's accounts and access come with them):
 ${skills}
 

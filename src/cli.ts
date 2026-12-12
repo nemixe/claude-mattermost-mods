@@ -22,6 +22,9 @@
  *   mmhub ws mode <ws> [router|solo|inherit]
  *                                   who answers the workspace's new threads: a router that hands work to workers
  *                                   (router), or one session per thread that does the work itself (solo, no router)
+ *   mmhub ws agent <ws> [claude|codex|inherit] [--model <codex model>|--model inherit]
+ *                                   the CLI the workspace's new workers run: Claude Code (claude) or OpenAI's
+ *                                   Codex (codex, on the machine's own `codex login`); routers stay on Claude Code
  *   mmhub ws trigger <ws> [mention|mention-only|laya|openrouter|inherit]
  *                                   which replies in the bot's threads reach it: all (mention), only those that
  *                                   @mention it (mention-only), or in threads it follows, those a judge (Laya, or a
@@ -98,7 +101,7 @@ import { randomBytes } from 'crypto'
 import { existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
-import { roundTrip, type HubMsg } from './shared/ipc'
+import { isAgent, roundTrip, type HubMsg } from './shared/ipc'
 import { DEFAULT_LAYA, DEFAULT_TRIGGER_MD, layaReady, loadTrigger, triggerFile, type LayaCall, type LayaConfig, type ServeConfig } from './hub/laya'
 import { DEFAULT_SERVE_PORT, DEFAULT_UNLOAD_MINUTES, installed, installedVersion, LAYA_PACKAGE, LAYA_PYTHON, SERVE_MODELS, SERVE_SESSION, serveEnv, serveKey, servePaths, startServe, warmUp } from './hub/layaserve'
 import { fmtLocal, hubTimezone, minGapMinutes, nextRun, parseSchedule, validTimezone } from './hub/cron'
@@ -123,7 +126,7 @@ import { PROVIDER_UNSET, shq } from './hub/spawn'
 import { Store } from './hub/store'
 import { buildReport, parseSince, reportText } from './hub/usage'
 import { readAuthStatus, type AuthStatus } from './hub/authcheck'
-import { addRepo, bindChannel, channelsOf, effective, setWorkspaceThreadMode, setWorkspaceTrigger, createWorkspace, ensureTemplate, listWorkspaces, loadBindings, loadWorkspace, personalOwner, removeRepo, setWorkspaceProviders, TEMPLATE_DIR, unbindChannel, validName } from './hub/workspaces'
+import { addRepo, bindChannel, channelsOf, effective, setWorkspaceAgent, setWorkspaceThreadMode, setWorkspaceTrigger, createWorkspace, ensureTemplate, listWorkspaces, loadBindings, loadWorkspace, personalOwner, removeRepo, setWorkspaceProviders, TEMPLATE_DIR, unbindChannel, validName } from './hub/workspaces'
 
 const argv = process.argv.slice(2)
 const json = argv.includes('--json')
@@ -518,6 +521,7 @@ async function ws(): Promise<never> {
       console.log(`trigger${w.trigger ? '' : ' (config.json)'}: ${tr}${tr === 'openrouter' ? ` (${cfg.openrouter.model})` : ''}${judged(tr) ? ` — rules: ${trig.own ? triggerFile(w.dir) : 'built-in (no TRIGGER.md)'}` : ''}`)
       const mode = effective(cfg, w).threadMode
       console.log(`threads${w.threadMode ? '' : ' (config.json)'}: ${modeText(mode)}`)
+      console.log(`agent${w.agent ?? w.workerAgent ? '' : ' (config.json)'}: ${agentText(effective(cfg, w))}`)
       if (mode === 'solo') {
         console.log(`effort: ${judged(tr)
           ? `chosen per message by ${tr === 'laya' ? 'Laya' : cfg.openrouter.model} (low to xhigh; one more call per message)`
@@ -538,6 +542,26 @@ async function ws(): Promise<never> {
       if (want !== 'inherit' && !isThreadMode(want)) out(false, usage)
       const after = effective(cfg, setWorkspaceThreadMode(cfg, w.name, want === 'inherit' ? undefined : want)).threadMode
       out(true, `workspace ${w.name}: ${modeText(after)}. New threads start this way; threads that already have a session keep theirs`)
+    }
+    case 'agent': {
+      const w = a1 ? loadWorkspace(cfg, a1) : undefined
+      const usage = 'usage: mmhub ws agent <workspace> [claude|codex|inherit] [--model <codex model>|--model inherit]'
+      const own = (x: { agent?: string; workerAgent?: string }) => x.agent ?? x.workerAgent
+      if (!w) out(false, a1 ? `no workspace ${a1}` : usage)
+      const args = [...rest]
+      const mi = args.indexOf('--model')
+      const model = mi >= 0 ? args.splice(mi, 2)[1] : undefined
+      if (mi >= 0 && !model) out(false, usage)
+      const [want] = args
+      if (want === undefined && model === undefined) out(true, `workspace ${w.name}: its sessions run ${agentText(effective(cfg, w))}${own(w) ? '' : ' (from config.json)'}`)
+      if (want !== undefined && want !== 'inherit' && !isAgent(want)) out(false, usage)
+      const before = effective(cfg, w).agent
+      const agent = want === undefined ? own(w) : want === 'inherit' ? undefined : want
+      const after = effective(cfg, setWorkspaceAgent(cfg, w.name, agent as 'claude' | 'codex' | undefined, model === 'inherit' ? null : model))
+      const note = after.agent === 'codex' && !(cfg.codexBin ?? Bun.which('codex', { PATH: cfg.path ?? process.env.PATH })) ? '. Warning: no codex CLI on the hub\'s PATH (install it, or set codexBin in config.json)' : ''
+      const live = (await hubRunning()) ? await controlOp('reload').then(r => r.ok, () => false) : false
+      const moved = after.agent === before ? '' : live ? ' Sessions that run the other move over, each after its current turn, starting a new conversation.' : ' Sessions that run the other move over when they next start, starting a new conversation.'
+      out(true, `workspace ${w.name}: its sessions (routers, workers, solo and meeting sessions) run ${agentText(after)}.${moved}${note}`)
     }
     case 'trigger': {
       const w = a1 ? loadWorkspace(cfg, a1) : undefined
@@ -581,6 +605,10 @@ async function ws(): Promise<never> {
 }
 
 /** What a thread mode means, in a line. */
+function agentText(e: { agent: string; codexModel?: string }): string {
+  return e.agent === 'codex' ? `Codex (${e.codexModel ?? "Codex's default model"})` : 'Claude Code'
+}
+
 function modeText(mode: 'router' | 'solo'): string {
   return mode === 'solo'
     ? 'solo — one session per thread (the worker model, all tools, its own worktrees) answers and does the work itself; no router'

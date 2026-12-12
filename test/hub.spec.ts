@@ -26,7 +26,7 @@ import { RETRY_DELAYS } from '../src/hub/lifecycle'
 import type { Mattermost, MMPost } from '../src/hub/mattermost'
 import { tmuxName, transcriptPath } from '../src/hub/spawn'
 import type { Tmux } from '../src/hub/tmux'
-import { bindChannel, createWorkspace, effective, loadBindings, loadWorkspace, setWorkspaceProviders, setWorkspaceThreadMode, setWorkspaceTrigger, type Workspace } from '../src/hub/workspaces'
+import { bindChannel, createWorkspace, effective, loadBindings, loadWorkspace, setWorkspaceAgent, setWorkspaceProviders, setWorkspaceThreadMode, setWorkspaceTrigger, type Workspace } from '../src/hub/workspaces'
 import { saveProviders, secretFile, writeSecret } from '../src/hub/providers'
 import { Store } from '../src/hub/store'
 import { Database } from 'bun:sqlite'
@@ -75,7 +75,7 @@ class FakeTmux {
 
 type Post = { id: string; root_id?: string; channel_id?: string; message: string }
 
-function setup(config: Record<string, unknown> = {}, before?: (stateDir: string) => void, deps: { claudeBin?: string } = {}) {
+function setup(config: Record<string, unknown> = {}, before?: (stateDir: string) => void, deps: { claudeBin?: string; codexBin?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mmhub-hub-'))
   const p = paths(join(dir, 'state'))
   mkdirSync(p.sessions, { recursive: true })
@@ -230,6 +230,146 @@ describe('the effort a router chooses', () => {
     await hub.enqueue(() => hub.cleanupDue(Date.now()))
     await until('the cleanup job', () => b.got.some(m => m.meta.kind === 'cleanup'))
     expect(hub.effortOf(key)).toBeUndefined()
+  }, T)
+})
+
+describe('Codex workers', () => {
+  const specOf = (tmux: FakeTmux, i: number) => {
+    const argv = tmux.launches[i]!.argv
+    expect(argv.slice(0, 2)).toEqual([process.execPath, join(import.meta.dir, '..', 'src', 'codex', 'driver.ts')])
+    return JSON.parse(readFileSync(argv[2]!, 'utf8'))
+  }
+
+  test('on Codex, a worker runs the Codex driver; its task, effort, turn end and resume go through it', async () => {
+    const { hub, tmux, w, p } = setup({ agent: 'codex' }, undefined, { codexBin: '/usr/local/bin/codex' })
+    const rkey = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'thread two' })
+    const res = JSON.parse(await handleCall(hub, rkey, 'delegate', { new_worker: { title: 'Fixer', summary: 'fixes things' }, task: 'fix the login bug', effort: 'max' }))
+    const key = res.worker_id as string
+    expect(hub.store.session(key)).toMatchObject({ agent: 'codex', model: 'codex' })
+    const spec = specOf(tmux, 0)
+    const row = hub.store.session(key)!
+    expect(spec).toMatchObject({
+      key, role: 'worker', codexBin: '/usr/local/bin/codex', cwd: row.cwd, approvalPolicy: 'on-request',
+      sandbox: { type: 'workspaceWrite', writableRoots: [row.cwd, join(w.dir, 'knowledge'), join(w.dir, 'inbox')] },
+      effortFile: join(p.sessions, key, 'effort'),
+    })
+    expect(spec.resumeThread).toBeUndefined()
+    expect(spec.mcpServers.mmhub.env).toMatchObject({ MMHUB_SESSION_KEY: key, MMHUB_TOOLS_ONLY: '1' })
+    expect(spec.developerInstructions).toContain('worker "Fixer"')
+    expect(spec.developerInstructions).toContain("The hub's tools are the `mmhub` MCP server's")
+    expect(tmux.launches[0]!.env).toMatchObject({ MMHUB_SESSION_KEY: key, MMHUB_ROLE: 'worker' })
+
+    // The driver is the session's connection: the task reaches it, at the level the router chose.
+    const b = await connect(hub, tmux, key, 1)
+    await until('the task', () => b.got.length === 1)
+    expect(b.got[0]!.meta.task_id).toBe(String(res.task_id))
+    expect(hub.effortOf(key)).toBe('max')
+    expect(await handleCall(hub, rkey, 'list_workers', {})).toContain('effort max')
+    expect(hub.hookContext(rkey)).toContain('Workers run a full Codex')
+
+    // Its SessionStart names Codex's thread; a Stop ends the task.
+    await hub.enqueue(() => hub.applyHook({ t: 'hook', key, event: 'SessionStart', session_id: 'codex-thread-1' }))
+    await hook(hub, key, 'Stop')
+    expect(hub.store.task(res.task_id)!.state).toBe('ended')
+    expect(hub.store.session(key)).toMatchObject({ status: 'idle', turns: 1, sessionId: 'codex-thread-1' })
+
+    // A restart resumes that thread; Codex isn't moved between the workspace's Claude providers.
+    const r = await hub.enqueue(() => hub.restart(key))
+    expect(r.state).toBe('restarted')
+    await connect(hub, tmux, key, 2)
+    expect(specOf(tmux, 1).resumeThread).toBe('codex-thread-1')
+    expect(hub.providerOf(key)).toBe('codex')
+    expect(await hub.enqueue(() => hub.rebalanceProviders())).toBe(0)
+  }, T)
+
+  test('one agent for every session: routers, workers, solo and meeting sessions; a router runs read-only, at low effort', async () => {
+    const { hub, tmux, w } = setup({ workerAgent: 'codex', codexModel: 'gpt-test' }, undefined, { codexBin: '/usr/local/bin/codex' })
+    expect(effective(hub.cfg, w)).toMatchObject({ agent: 'codex', codexModel: 'gpt-test' }) // its name before still works
+    const router = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'routed' })
+    expect(hub.store.session(router)).toMatchObject({ agent: 'codex', model: 'gpt-test' })
+    await hub.enqueue(() => hub.deliver(router, 'hi', { chat_id: 'C1', thread_id: 'T2', message_id: 'M0' }))
+    const rspec = specOf(tmux, 0)
+    expect(rspec).toMatchObject({ key: router, role: 'router', model: 'gpt-test', cwd: w.dir, approvalPolicy: 'never', sandbox: { type: 'readOnly' }, defaultEffort: 'low' })
+    expect(rspec.developerInstructions).toContain('# Role: thread router')
+    expect(rspec.mcpServers.mmhub.env).toMatchObject({ MMHUB_ROLE: 'router', MMHUB_TOOLS_ONLY: '1' })
+    await connect(hub, tmux, router, 1)
+
+    const worker = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    expect(hub.store.session(worker)).toMatchObject({ agent: 'codex', model: 'gpt-test' })
+    const meeting = hub.createMeetingSession({ threadId: 'T2', workspace: w, code: 'abc-defg-hij' })
+    expect(hub.store.session(meeting)).toMatchObject({ solo: true, agent: 'codex', model: 'gpt-test' })
+
+    setWorkspaceThreadMode(hub.cfg, w.name, 'solo')
+    hub.reloadConfig()
+    const key = hub.createRouter({ threadId: 'T3', channelId: 'C1', workspace: hub.ws(w.name)!, label: 'solo one' })
+    expect(hub.store.session(key)).toMatchObject({ solo: true, agent: 'codex', model: 'gpt-test' })
+    await hub.enqueue(() => hub.deliver(key, 'hello', { chat_id: 'C1', thread_id: 'T3', message_id: 'M1' }))
+    const spec = specOf(tmux, 1)
+    expect(spec).toMatchObject({ key, role: 'router', model: 'gpt-test', cwd: w.dir })
+    expect(spec.sandbox.type).not.toBe('readOnly')
+    expect(spec.defaultEffort).toBeUndefined()
+    expect(spec.mcpServers.mmhub.env).toMatchObject({ MMHUB_ROLE: 'router', MMHUB_SOLO: '1', MMHUB_TOOLS_ONLY: '1' })
+    expect(spec.developerInstructions).toContain('# Role: thread session')
+    expect(spec.developerInstructions).toContain('change repos only in your own worktree')
+    const b = await connect(hub, tmux, key, 2)
+    await until('the message', () => b.got.length === 1)
+    expect(b.got[0]!.content).toBe('hello')
+  }, T)
+
+  test('when the agent changes, sessions move to it: a live one after its turn, a stopped one when it starts, each anew', async () => {
+    const { hub, tmux, w } = setup({}, undefined, { codexBin: '/usr/local/bin/codex' })
+    const { key } = worker(hub, w)
+    const stopped = hub.createWorker({ workspace: w, title: 'Later', summary: '' })
+    expect(await hub.enqueue(() => hub.ensureStarted(key))).toBe('live')
+    await connect(hub, tmux, key, 1)
+    expect(tmux.launches[0]!.argv[0]).toBe('/bin/claude')
+    await hook(hub, key, 'Stop')
+    expect(hub.store.session(key)!.turns).toBe(1)
+    expect(await hub.enqueue(() => hub.rebalanceAgents())).toBe(0)
+
+    const ws = setWorkspaceAgent(hub.cfg, w.name, 'codex', 'gpt-test')
+    expect(effective(hub.cfg, ws)).toMatchObject({ agent: 'codex', codexModel: 'gpt-test' })
+    hub.reloadConfig()
+    expect(await hub.enqueue(() => hub.rebalanceAgents())).toBe(1)
+    await connect(hub, tmux, key, 2)
+    expect(hub.store.session(key)).toMatchObject({ agent: 'codex', model: 'gpt-test', turns: 0 })
+    expect(specOf(tmux, 1)).toMatchObject({ key, role: 'worker', model: 'gpt-test' })
+    expect(specOf(tmux, 1).resumeThread).toBeUndefined()
+    expect(hub.providerOf(key)).toBe('codex')
+
+    expect(await hub.enqueue(() => hub.ensureStarted(stopped))).toBe('live')
+    expect(hub.store.session(stopped)).toMatchObject({ agent: 'codex', model: 'gpt-test' })
+    expect(specOf(tmux, 2).key).toBe(stopped)
+
+    // And back: the setting is the workspace's, not the session's.
+    setWorkspaceAgent(hub.cfg, w.name, 'claude')
+    hub.reloadConfig()
+    expect(await hub.enqueue(() => hub.rebalanceAgents())).toBe(2)
+    await until('both back on Claude', () => [key, stopped].every(k => hub.store.session(k)!.agent === undefined))
+    expect(hub.store.session(key)!.model).toBe(effective(hub.cfg, w).workerModel)
+  }, T)
+
+  test("without a codex CLI, a Codex worker can't start and its thread is told how to fix it", async () => {
+    const { hub, tmux, w, posts } = setup({ agent: 'codex' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    expect(await hub.enqueue(() => hub.ensureStarted(key))).toBe('failed')
+    expect(tmux.launches.length).toBe(0)
+    expect(hub.store.session(key)!.status).toBe('failed')
+    expect(posts.at(-1)!.message).toContain('no `codex` CLI')
+  }, T)
+
+  test('a driver that could not start leaves why, and the thread hears it', async () => {
+    const { hub, tmux, w, posts, p } = setup({ agent: 'codex' }, undefined, { codexBin: '/usr/local/bin/codex' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    await hub.enqueue(() => hub.ensureStarted(key))
+    writeFileSync(join(p.sessions, key, 'codex-error'), 'codex app-server: Not logged in\n')
+    tmux.alive.delete(tmuxName(key)) // the driver exited
+    await until('the notice', () => posts.some(x => x.message.includes("Couldn't start")))
+    expect(posts.find(x => x.message.includes("Couldn't start"))!.message).toContain('Codex: codex app-server: Not logged in')
+    // A Claude provider isn't blamed for it.
+    expect(hub.providerHealth('default')).toBeUndefined()
   }, T)
 })
 

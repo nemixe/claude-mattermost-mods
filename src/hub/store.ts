@@ -14,7 +14,7 @@
  */
 
 import { Database } from 'bun:sqlite'
-import type { Effort } from '../shared/ipc'
+import type { Agent, Effort } from '../shared/ipc'
 import type { CloseReason, SessionStatus } from '../shared/snapshot'
 
 export type Role = 'router' | 'worker'
@@ -53,6 +53,8 @@ export type SessionRow = {
    * no router in between. Fixed when the thread starts.
    */
   solo?: boolean
+  /** The CLI it runs (ipc.ts AGENTS): unset is Claude Code. Fixed when the session is made. */
+  agent?: Exclude<Agent, 'claude'>
 }
 
 export type ThreadRow = {
@@ -117,7 +119,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   key TEXT PRIMARY KEY, role TEXT NOT NULL, workspace TEXT NOT NULL, session_id TEXT NOT NULL,
   status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL, cwd TEXT NOT NULL,
   created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, busy_since INTEGER,
-  closed_at INTEGER, close_reason TEXT, turns INTEGER NOT NULL DEFAULT 0, solo INTEGER NOT NULL DEFAULT 0
+  closed_at INTEGER, close_reason TEXT, turns INTEGER NOT NULL DEFAULT 0, solo INTEGER NOT NULL DEFAULT 0, agent TEXT
 );
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, workspace TEXT NOT NULL, router_key TEXT NOT NULL UNIQUE,
@@ -253,6 +255,7 @@ function toSession(r: Raw): SessionRow {
     createdAt: Number(r.created_at), lastActiveAt: Number(r.last_active_at), busySince: n(r.busy_since),
     closedAt: n(r.closed_at), closeReason: s(r.close_reason) as CloseReason | undefined, turns: Number(r.turns),
     ...(r.solo ? { solo: true } : {}),
+    ...(r.agent === 'codex' ? { agent: 'codex' as const } : {}),
   }
 }
 function toLink(r: Raw): LinkRow {
@@ -337,6 +340,7 @@ export class Store {
     if (!has('workers', 'direct')) this.db.exec('ALTER TABLE workers ADD COLUMN direct INTEGER NOT NULL DEFAULT 0')
     if (!has('tasks', 'effort')) this.db.exec('ALTER TABLE tasks ADD COLUMN effort TEXT')
     if (!has('sessions', 'solo')) this.db.exec('ALTER TABLE sessions ADD COLUMN solo INTEGER NOT NULL DEFAULT 0')
+    if (!has('sessions', 'agent')) this.db.exec('ALTER TABLE sessions ADD COLUMN agent TEXT')
   }
 
   // ---------------------------------------------------------------- sessions
@@ -356,8 +360,8 @@ export class Store {
   }
 
   insertSession(r: SessionRow): void {
-    this.db.query(`INSERT INTO sessions (key, role, workspace, session_id, status, pinned, model, cwd, created_at, last_active_at, turns, solo)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(r.key, r.role, r.workspace, r.sessionId, r.status, r.pinned ? 1 : 0, r.model, r.cwd, r.createdAt, r.lastActiveAt, r.turns, r.solo ? 1 : 0)
+    this.db.query(`INSERT INTO sessions (key, role, workspace, session_id, status, pinned, model, cwd, created_at, last_active_at, turns, solo, agent)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(r.key, r.role, r.workspace, r.sessionId, r.status, r.pinned ? 1 : 0, r.model, r.cwd, r.createdAt, r.lastActiveAt, r.turns, r.solo ? 1 : 0, r.agent ?? null)
   }
 
   /** A solo thread session's own worktrees (prepare_repo), by repo name. */
@@ -400,6 +404,7 @@ export class Store {
     const map: Record<string, string> = {
       workspace: 'workspace', sessionId: 'session_id', status: 'status', pinned: 'pinned', model: 'model', cwd: 'cwd',
       lastActiveAt: 'last_active_at', busySince: 'busy_since', closedAt: 'closed_at', closeReason: 'close_reason', turns: 'turns',
+      agent: 'agent',
     }
     const sets: string[] = []
     const args: (string | number | null)[] = []

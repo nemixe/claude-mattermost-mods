@@ -65,7 +65,9 @@ const version = (JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as
 
 const mm = new Mattermost(url!, token!)
 const tmux = new Tmux(cfg.tmuxSocket, cleanEnv({ ...process.env, PATH }), tmuxBin!)
-const hub = new Hub({ paths: p, mm, tmux, claudeBin: claudeBin!, bunBin, version, cliPath: join(ROOT, 'src', 'cli.ts') })
+// Codex sessions only (config.json agent, or a workspace's): without the CLI they can't start, and say so.
+const codexBin = cfg.codexBin ?? Bun.which('codex', { PATH }) ?? undefined
+const hub = new Hub({ paths: p, mm, tmux, claudeBin: claudeBin!, ...(codexBin ? { codexBin } : {}), bunBin, version, cliPath: join(ROOT, 'src', 'cli.ts') })
 
 let stopping = false
 async function shutdown(): Promise<void> {
@@ -85,7 +87,7 @@ process.on('unhandledRejection', err => log('hub', `unhandled: ${errMsg(err)}`))
 
 try {
   await hub.start()
-  log('hub', `ready — v${version}, state ${p.dir}, workspaces ${cfg.workspacesDir}, claude ${claudeBin}`)
+  log('hub', `ready — v${version}, state ${p.dir}, workspaces ${cfg.workspacesDir}, claude ${claudeBin}${codexBin ? `, codex ${codexBin}` : ''}`)
 } catch (err) {
   server.close()
   fail(`could not connect to Mattermost at ${url}: ${errMsg(err)}`)

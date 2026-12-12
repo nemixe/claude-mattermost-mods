@@ -25,10 +25,12 @@ export async function control(hub: Hub, op: string, args: Record<string, unknown
       if (unread) return { ok: false, message: `config not reloaded: ${unread}` }
       // Changed provider chains: live sessions move over (after their current turn).
       const moved = await hub.enqueue(() => hub.rebalanceProviders())
+      // A changed agent (config.json or a workspace's): live sessions move to it (after their current turn).
+      const switched = await hub.enqueue(() => hub.rebalanceAgents())
       await hub.enqueue(() => hub.keepLaya()) // laya-serve switched on, or its port changed
       hub.keepLocalApi() // the decide endpoint switched on or off, or moved
       hub.status.write()
-      return { ok: true, message: `config reloaded${moved ? `; ${moved} session${moved === 1 ? '' : 's'} moving to another provider` : ''}` }
+      return { ok: true, message: `config reloaded${moved ? `; ${moved} session${moved === 1 ? '' : 's'} moving to another provider` : ''}${switched ? `; ${switched} session${switched === 1 ? '' : 's'} moving to another agent` : ''}` }
     }
     case 'provider': {
       // reset: forget a provider's failures (it was fixed) · changed: providers.json or a chain changed

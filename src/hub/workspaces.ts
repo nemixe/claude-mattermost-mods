@@ -19,6 +19,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
+import { isAgent, type Agent } from '../shared/ipc'
 import { expandHome } from '../shared/paths'
 import { denied, logUnreadable, readable, readJson, slug, Unreadable, writeJsonAtomic } from '../shared/util'
 import { hours, isThreadMode, isTrigger, type HubConfig, type IdleMinutes, type ThreadMode, type Trigger } from './config'
@@ -34,6 +35,12 @@ export type WorkspaceManifest = {
   routerModel?: string
   workerModel?: string
   workerPermissionMode?: string
+  /** The CLI every session here runs ("claude" or "codex"). Unset: config.json `agent`. */
+  agent?: Agent
+  /** Its name before `agent`: still read, and dropped when the agent is set. */
+  workerAgent?: Agent
+  /** The model this workspace's Codex sessions use. Unset: config.json `codexModel`, else Codex's default. */
+  codexModel?: string
   idleMinutes?: Partial<IdleMinutes>
   /** Hours a worker may go without activity before its cleanup job (else config.json's; 0 = never). */
   cleanupHours?: number
@@ -380,6 +387,18 @@ export function setWorkspaceThreadMode(cfg: HubConfig, wsName: string, mode: Thr
   return w
 }
 
+/** Set the CLI a workspace's sessions run (and, for Codex, their model); undefined goes back to config.json's. */
+export function setWorkspaceAgent(cfg: HubConfig, wsName: string, agent: Agent | undefined, codexModel?: string | null): Workspace {
+  const w = manifestOf(cfg, wsName)
+  delete w.workerAgent
+  if (agent) w.agent = agent
+  else delete w.agent
+  if (codexModel) w.codexModel = codexModel
+  else if (codexModel === null) delete w.codexModel
+  saveManifest(w)
+  return w
+}
+
 /** Set a workspace's provider chain; an empty list goes back to the hub-wide one. */
 export function setWorkspaceProviders(cfg: HubConfig, wsName: string, providers: string[]): Workspace {
   const w = manifestOf(cfg, wsName)
@@ -487,6 +506,8 @@ export function effective(cfg: HubConfig, w: Workspace) {
     routerModel: w.routerModel ?? cfg.routerModel,
     workerModel: w.workerModel ?? cfg.workerModel,
     workerPermissionMode: w.workerPermissionMode ?? cfg.workerPermissionMode,
+    agent: (isAgent(w.agent) ? w.agent : isAgent(w.workerAgent) ? w.workerAgent : cfg.agent) as Agent,
+    codexModel: (typeof w.codexModel === 'string' && w.codexModel.trim()) || cfg.codexModel,
     idleMinutes: { ...cfg.idleMinutes, ...(w.idleMinutes ?? {}) } as IdleMinutes,
     cleanupHours: hours(w.cleanupHours) ?? cfg.cleanupHours,
     trigger: (isTrigger(w.trigger) ? w.trigger : cfg.trigger) as Trigger,

@@ -8,6 +8,11 @@ export const PROTO = 1
 
 export type Role = 'router' | 'worker'
 
+/** The CLI a session runs: Claude Code (default) or OpenAI's Codex (workers only, src/codex/driver.ts). */
+export const AGENTS = ['claude', 'codex'] as const
+export type Agent = (typeof AGENTS)[number]
+export const isAgent = (s: unknown): s is Agent => typeof s === 'string' && (AGENTS as readonly string[]).includes(s)
+
 /** How hard a worker's model thinks about a task (Claude Code's effort levels), lowest first. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export type Effort = (typeof EFFORTS)[number]
@@ -16,7 +21,11 @@ export const isEffort = (s: unknown): s is Effort => typeof s === 'string' && (E
 export type HookEvent = 'SessionStart' | 'Stop' | 'StopFailure' | 'SessionEnd' | 'PreToolUse'
 
 export type ClientMsg =
-  | { t: 'hello'; proto: number; role: Role; key: string; pid: number; claudePid?: number }
+  /**
+   * toolsOnly: a connection that only calls tools for the session (a Codex session's
+   * MCP bridge). The session's own connection, which gets its messages, is its driver.
+   */
+  | { t: 'hello'; proto: number; role: Role; key: string; pid: number; claudePid?: number; toolsOnly?: boolean }
   | { t: 'call'; id: number; tool: string; args: Record<string, unknown> }
   | { t: 'permission_request'; request_id: string; tool_name: string; description: string; input_preview: string }
   /** spawn: the launch the hook came from (MMHUB_SPAWN), so a late hook of a replaced process is ignored. */
