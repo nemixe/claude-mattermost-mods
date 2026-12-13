@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { DEFAULT_CONFIG, isTrigger, loadConfig, type HubConfig } from '../src/hub/config'
@@ -287,6 +287,26 @@ describe('status snapshot', () => {
 })
 
 describe('workspace-template', () => {
+  test("AGENTS.md (what Codex and Antigravity read) links to each folder's own CLAUDE.md; one already there is kept", () => {
+    const { cfg } = setup()
+    const tpl = ensureTemplate(cfg)
+    expect(readlinkSync(join(tpl, 'AGENTS.md'))).toBe('CLAUDE.md')
+    const w = createWorkspace(cfg, 'nemo', 'Nemo product')
+    expect(readlinkSync(join(w.dir, 'AGENTS.md'))).toBe('CLAUDE.md')
+    writeFileSync(join(w.dir, 'CLAUDE.md'), 'edited')
+    expect(readFileSync(join(w.dir, 'AGENTS.md'), 'utf8')).toBe('edited')
+    // A workspace's own AGENTS.md (a file, or a link elsewhere) stays.
+    unlinkSync(join(w.dir, 'AGENTS.md'))
+    writeFileSync(join(w.dir, 'AGENTS.md'), 'own rules')
+    createWorkspace(cfg, 'nemo')
+    expect(readFileSync(join(w.dir, 'AGENTS.md'), 'utf8')).toBe('own rules')
+    const other = createWorkspace(cfg, 'other')
+    unlinkSync(join(other.dir, 'AGENTS.md'))
+    symlinkSync('missing.md', join(other.dir, 'AGENTS.md'))
+    createWorkspace(cfg, 'other')
+    expect(readlinkSync(join(other.dir, 'AGENTS.md'))).toBe('missing.md')
+  })
+
   test('created with defaults inside workspacesDir, never overwritten, not a workspace', () => {
     const { cfg } = setup()
     const tpl = ensureTemplate(cfg)

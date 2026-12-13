@@ -823,7 +823,9 @@ mmhub ws agent <workspace> codex --model <model>   # its model; --model inherit:
   `tmux attach` shows what it does. Typing a line sends it to the session, Ctrl-C stops
   the running turn and `/exit` ends the session.
 - **What it gets.**
-  - Its role's prompt and the workspace's `CLAUDE.md` as its instructions.
+  - Its role's prompt as its instructions. A session in the workspace folder (a router, a
+    solo or direct session) reads the workspace's `CLAUDE.md` itself, through its `AGENTS.md`
+    link; a worker gets it with its instructions.
   - The hub's tools (the `mmhub` MCP server) and the workspace's `.mcp.json` servers.
   - Its tools run without approval prompts.
   - Your own `~/.codex` config, plugins and MCP servers load too.
@@ -878,7 +880,9 @@ mmhub ws agent <workspace> antigravity --model gemini-4-neon    # its model (`ag
   `tmux attach` shows what it does. Typing a line sends it to the session, Ctrl-C stops
   the running turn and `/exit` ends the session.
 - **What it gets.**
-  - Its role's prompt and the workspace's `CLAUDE.md`, appended to agy's own system prompt.
+  - Its role's prompt, appended to agy's own system prompt. The workspace's `CLAUDE.md`
+    comes as for Codex: read through `AGENTS.md` in the workspace folder, with the
+    instructions for a worker.
   - The hub's tools (the `mmhub` MCP server, loaded with the session) and the workspace's
     `.mcp.json` servers.
   - Its folders besides its own: a worker's `knowledge/`, `inbox/` and repos' `.git`, a
@@ -909,6 +913,9 @@ notes, `.claude/settings.json` permission rules, `.mcp.json` servers or any othe
 - Its `workspace.json` holds default settings for new workspaces (e.g. `workerModel`,
   `idleMinutes`, `cleanupHours`, `baseRef`); `name`, `description` and `repos` there are ignored.
 - Not copied: `_TEMPLATE.md` (its own notes), `workspace.json`, `repos/`, `.worktrees/`, `inbox/`, `.git`.
+- Each workspace, and the template, has an `AGENTS.md` that links to its own `CLAUDE.md`:
+  the name [Codex](#codex-instead-of-claude-code) and [Antigravity](#antigravity-instead-of-claude-code)
+  read, so they follow the same instructions. An `AGENTS.md` of a workspace's own is kept.
 - Existing workspaces are never changed, and once the template exists the hub never
   re-adds files you deleted from it. `workspace-template` is a reserved name.
 - `mmhub ws template` prints its path.

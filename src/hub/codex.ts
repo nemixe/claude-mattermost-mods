@@ -4,8 +4,8 @@
  * pane. Pure apart from writing the spec file — the mapping is unit-tested.
  *
  * What Claude Code gets from flags and hooks, Codex gets here:
- * - the system prompt → developerInstructions (with the bridge's instructions and the
- *   workspace's CLAUDE.md, which Codex doesn't read by itself);
+ * - the system prompt → developerInstructions (with the bridge's instructions and, for a
+ *   worker, the workspace's CLAUDE.md: in the workspace folder Codex reads it itself, as AGENTS.md);
  * - --mcp-config → mcp_servers: the workspace's .mcp.json servers and mmhub, whose
  *   bridge runs tools-only (Codex has no channels: the driver delivers messages);
  * - --permission-mode → a sandbox and an approval policy (approvals go to the thread as 🔐 posts);
@@ -103,11 +103,25 @@ export function codexFiles(f: SessionFiles): { spec: string; state: string; erro
   return { spec: join(f.dir, 'codex.json'), state: join(f.dir, 'codex-state'), error: join(f.dir, 'codex-error') }
 }
 
-/** The text a Codex session starts with: its role prompt, the bridge's rules, the workspace's CLAUDE.md. */
-export function codexInstructions(o: { prompt: string; role: Role; reports: Reports; direct?: boolean; solo?: boolean; workspaceDir: string }): string {
+/**
+ * Whether Codex or Antigravity loads the workspace's CLAUDE.md itself: a session in the
+ * workspace folder reads its AGENTS.md (a link to CLAUDE.md, workspaces.ts), as both read
+ * AGENTS.md in their working folder. A worker, in .worktrees/<id>, doesn't: neither looks
+ * above a folder that isn't in a git repo.
+ */
+export function readsAgentsMd(workspaceDir: string, cwd: string): boolean {
+  return resolve(cwd) === resolve(workspaceDir) && existsSync(join(workspaceDir, 'AGENTS.md'))
+}
+
+/**
+ * The text a Codex or Antigravity session starts with: its role prompt, the bridge's rules,
+ * and the workspace's CLAUDE.md unless it reads that itself (readsAgentsMd), which keeps it
+ * current when it is edited.
+ */
+export function codexInstructions(o: { prompt: string; role: Role; reports: Reports; direct?: boolean; solo?: boolean; workspaceDir: string; cwd?: string }): string {
   let claudeMd = ''
   try {
-    claudeMd = readFileSync(join(o.workspaceDir, 'CLAUDE.md'), 'utf8').trim()
+    if (!o.cwd || !readsAgentsMd(o.workspaceDir, o.cwd)) claudeMd = readFileSync(join(o.workspaceDir, 'CLAUDE.md'), 'utf8').trim()
   } catch {}
   return [
     o.prompt.trim(),
@@ -142,7 +156,7 @@ export function writeCodexSpec(o: {
   const cf = codexFiles(f)
   const ws = peekJson<{ mcpServers?: Record<string, unknown> }>(join(o.workspace.dir, '.mcp.json'), () => ({})).mcpServers ?? {}
   // Like Claude's system prompt, the instructions are fixed when the session is made: a resumed thread keeps its own.
-  if (!existsSync(f.prompt)) writeFileSync(f.prompt, codexInstructions({ prompt: o.prompt, role: o.role, reports: o.reports, direct: o.direct, solo: o.solo, workspaceDir: o.workspace.dir }), { mode: 0o600 })
+  if (!existsSync(f.prompt)) writeFileSync(f.prompt, codexInstructions({ prompt: o.prompt, role: o.role, reports: o.reports, direct: o.direct, solo: o.solo, workspaceDir: o.workspace.dir, cwd: o.cwd }), { mode: 0o600 })
   const spec: CodexSpec = {
     key: o.key,
     role: o.role,

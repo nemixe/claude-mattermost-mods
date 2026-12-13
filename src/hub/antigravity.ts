@@ -6,7 +6,8 @@
  *
  * What Claude Code gets from flags and hooks, Antigravity gets here:
  * - the system prompt → appended to agy's own (session/new's _meta.antigravity.systemPrompt),
- *   with the bridge's instructions and the workspace's CLAUDE.md (as for Codex);
+ *   with the bridge's instructions and, for a worker, the workspace's CLAUDE.md (as for
+ *   Codex; in the workspace folder agy reads it itself, as AGENTS.md);
  * - --mcp-config → the session's mcpServers: the workspace's .mcp.json servers and mmhub,
  *   whose bridge runs tools-only (the driver delivers messages), its tools loaded eagerly;
  * - --add-dir → the session's additionalDirectories;
@@ -135,7 +136,7 @@ export function writeAntigravitySpec(o: {
   const af = antigravityFiles(f)
   const ws = peekJson<{ mcpServers?: Record<string, unknown> }>(join(o.workspace.dir, '.mcp.json'), () => ({})).mcpServers ?? {}
   // Like Claude's system prompt, the instructions are fixed when the session is made.
-  if (!existsSync(f.prompt)) writeFileSync(f.prompt, codexInstructions({ prompt: o.prompt, role: o.role, reports: o.reports, direct: o.direct, solo: o.solo, workspaceDir: o.workspace.dir }), { mode: 0o600 })
+  if (!existsSync(f.prompt)) writeFileSync(f.prompt, codexInstructions({ prompt: o.prompt, role: o.role, reports: o.reports, direct: o.direct, solo: o.solo, workspaceDir: o.workspace.dir, cwd: o.cwd }), { mode: 0o600 })
   const repos = o.workspace.repos.map(r => resolve(r.path))
   // A router or a direct session uses the repos where they are; a worker or solo session works in its own worktrees (cwd), knowledge/, inbox/ and its repos' .git (as on Codex).
   const dirs = o.readOnly || o.direct ? repos : workerWritableRoots(o.workspace, o.cwd)

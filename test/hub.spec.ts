@@ -397,6 +397,8 @@ describe('Antigravity sessions', () => {
     const mmhub = spec.mcpServers.find((s: { name: string }) => s.name === 'mmhub')
     expect(mmhub.env).toEqual(expect.arrayContaining([{ name: 'MMHUB_SESSION_KEY', value: key }, { name: 'MMHUB_TOOLS_ONLY', value: '1' }]))
     expect(spec.systemPrompt).toContain('worker "Fixer"')
+    // A worker (in .worktrees/<id>) doesn't find the workspace's AGENTS.md: its CLAUDE.md comes with its instructions.
+    expect(spec.systemPrompt).toContain('## Workspace instructions (its CLAUDE.md)')
     expect(tmux.launches[0]!.env).toMatchObject({ MMHUB_SESSION_KEY: key, MMHUB_ROLE: 'worker' })
 
     const b = await connect(hub, tmux, key, 1)
@@ -432,6 +434,8 @@ describe('Antigravity sessions', () => {
     const spec = specOf(tmux, 0)
     expect(spec).toMatchObject({ key: router, role: 'router', model: 'gemini-4-neon', cwd: w.dir, mode: 'default', asks: 'deny', defaultEffort: 'low' })
     expect(spec.systemPrompt).toContain('# Role: thread router')
+    // In the workspace folder, agy reads AGENTS.md (a link to CLAUDE.md) itself: not twice, and never a stale copy.
+    expect(spec.systemPrompt).not.toContain('## Workspace instructions')
     const b = await connect(hub, tmux, router, 1)
     await until('the message', () => b.got.length === 1)
   }, T)

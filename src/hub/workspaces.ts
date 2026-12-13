@@ -6,6 +6,7 @@
  *   <ws>/workspace.json          manifest
  *   <ws>/CLAUDE.md               workspace instructions (loaded by every session: routers run in <ws>,
  *                                workers in <ws>/.worktrees/<id>, so it is a parent-folder CLAUDE.md)
+ *   <ws>/AGENTS.md               a link to CLAUDE.md: the name Codex and Antigravity (agy) read
  *   <ws>/knowledge/              shared notes (routers read, workers read/write)
  *   <ws>/TRIGGER.md              optional: when the bot answers without an @mention (trigger "laya"; laya.ts)
  *   <ws>/.claude/settings.json   workspace permission rules (merged into each session's --settings)
@@ -17,7 +18,7 @@
  * New workspaces are copied from <workspacesDir>/workspace-template/ (see ensureTemplate).
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 import { isAgent, type Agent } from '../shared/ipc'
 import { expandHome } from '../shared/paths'
@@ -202,6 +203,8 @@ Mattermost). Existing workspaces are not changed.
   thread sessions. Without one they use config.json \`routerPersona\`, else none.
 - Add a \`TRIGGER.md\` to give new workspaces starter rules for when the bot answers
   without an @mention (used when their trigger is "laya").
+- \`AGENTS.md\` is a link to \`CLAUDE.md\` (the name Codex and Antigravity read): each new
+  workspace gets its own link to its own \`CLAUDE.md\`.
 - \`workspace.json\` here holds default settings for new workspaces, e.g.
   \`{"workerModel": "opus", "idleMinutes": {"router": 10, "worker": 60}, "baseRef": "origin/main"}\`.
   Its \`name\`, \`description\` and \`repos\` are ignored.
@@ -223,6 +226,21 @@ function putIfMissing(file: string, text: string): void {
 }
 
 /**
+ * AGENTS.md as a link to the folder's CLAUDE.md: the file Codex and Antigravity (agy) read,
+ * always the same text. Not when an AGENTS.md (or a link by that name) is there already.
+ */
+export function linkAgentsMd(dir: string): void {
+  try {
+    lstatSync(join(dir, 'AGENTS.md'))
+    return
+  } catch {}
+  if (!existsSync(join(dir, 'CLAUDE.md'))) return
+  try {
+    symlinkSync('CLAUDE.md', join(dir, 'AGENTS.md'))
+  } catch {}
+}
+
+/**
  * Create the template folder with the default files the first time the
  * workspaces folder is used. Once it exists it is the user's: edits and
  * deletions stick. Returns its path.
@@ -233,6 +251,7 @@ export function ensureTemplate(cfg: HubConfig): string {
   mkdirSync(join(dir, 'knowledge'), { recursive: true })
   putIfMissing(join(dir, '_TEMPLATE.md'), TEMPLATE_README)
   putIfMissing(join(dir, 'CLAUDE.md'), CLAUDE_MD)
+  linkAgentsMd(dir)
   putIfMissing(join(dir, 'knowledge', 'README.md'), KNOWLEDGE_README)
   putIfMissing(join(dir, '.claude', 'settings.json'), DEFAULT_SETTINGS)
   putIfMissing(join(dir, '.mcp.json'), DEFAULT_MCP)
@@ -281,6 +300,8 @@ export function createWorkspace(cfg: HubConfig, name: string, description?: stri
   copyTemplateTree(tpl, dir, vars)
   // Anything the template lacks (deleted on purpose or not) still gets a default.
   putIfMissing(join(dir, 'CLAUDE.md'), fill(CLAUDE_MD, vars))
+  // The template's own AGENTS.md link isn't copied (a link to its CLAUDE.md): each workspace links to its own.
+  linkAgentsMd(dir)
   putIfMissing(join(dir, 'knowledge', 'README.md'), fill(KNOWLEDGE_README, vars))
   putIfMissing(join(dir, '.claude', 'settings.json'), DEFAULT_SETTINGS)
   putIfMissing(join(dir, '.gitignore'), DEFAULT_GITIGNORE)
