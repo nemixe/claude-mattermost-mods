@@ -13,8 +13,10 @@ the official Telegram channel plugin does, but with many sessions:
   [Solo threads](#solo-threads-no-router)). `mmhub usage` compares what each costs.
 - **Workspaces.** Each workspace is a folder with its own `CLAUDE.md`, a `knowledge/`
   folder and several repos. Bind any number of channels to a workspace.
-- **Claude Code or Codex.** `mmhub ws agent <ws> codex` makes all of a workspace's
-  sessions run OpenAI's Codex (see [Codex](#codex-instead-of-claude-code)).
+- **Claude Code, Codex or Antigravity.** `mmhub ws agent <ws> codex` makes all of a
+  workspace's sessions run OpenAI's Codex (see [Codex](#codex-instead-of-claude-code)),
+  `mmhub ws agent <ws> antigravity` Google's Antigravity CLI (see
+  [Antigravity](#antigravity-instead-of-claude-code)).
 - **A worker pool per workspace.** Routers pick the worker whose title/summary fits
   (across threads and channels) or create a new one (Opus by default). Each works in its
   own git worktree (`mm/<worker>` branch) and reports to the router, which passes on what
@@ -842,6 +844,60 @@ mmhub ws agent <workspace> codex --model <model>   # its model; --model inherit:
     something it started still runs.
   - `mmhub usage` doesn't count Codex sessions.
 
+## Antigravity instead of Claude Code
+
+A workspace's sessions can also run Google's Antigravity CLI (`agy`): all of them,
+routers, workers, [solo thread sessions](#solo-threads-no-router) and meeting sessions, on
+one model.
+
+```bash
+mmhub ws agent <workspace> antigravity                          # claude | codex | antigravity | inherit
+mmhub ws agent <workspace> antigravity --model gemini-4-neon    # its model (`agy models`); --model inherit: agy's default
+```
+
+- **One agent per workspace**, as for Codex: `"agent": "antigravity"` in `config.json`
+  sets it for every workspace without its own, and `antigravityModel` is the model every
+  Antigravity session uses. A model is either a model option (`gemini-4-neon`, its thinking
+  level then set per turn) or a model id from `agy models` (`gemini-4-neon-high`).
+  Changing the agent moves sessions over the same way, each starting a new conversation.
+- **Setup.** `agy` must be installed and signed in on the hub's machine (`agy login`). It
+  was built and tested against agy 1.5.30. Antigravity sessions run on that sign-in, not on
+  the workspace's [providers](#providers-and-fallback). The hub finds `agy` on its `PATH`,
+  or uses `antigravityBin` in `config.json`.
+- **How it runs.** An Antigravity session's tmux pane runs the hub's Antigravity driver
+  (`src/antigravity/driver.ts`), which runs `agy acp`, agy's
+  [Agent Client Protocol](https://agentclientprotocol.com) server, and is the session's
+  connection to the hub:
+  - A message starts a turn (`session/prompt`). One that arrives during a turn steers it:
+    agy takes it into the running turn. One that arrives while agy waits for a 🔐 answer
+    waits until that is answered.
+  - The end of a turn is reported like Claude Code's Stop hook (so a session that wrote its
+    answer without calling `reply` is sent back once), a failed one like an API error.
+  - Each turn runs at the effort the hub set, as agy's thinking level (`max` is `xhigh`).
+
+  `tmux attach` shows what it does. Typing a line sends it to the session, Ctrl-C stops
+  the running turn and `/exit` ends the session.
+- **What it gets.**
+  - Its role's prompt and the workspace's `CLAUDE.md`, appended to agy's own system prompt.
+  - The hub's tools (the `mmhub` MCP server, loaded with the session) and the workspace's
+    `.mcp.json` servers.
+  - Its folders besides its own: a worker's `knowledge/`, `inbox/` and repos' `.git`, a
+    router's or direct session's repos.
+  - Your own agy settings, plugins, skills and MCP servers load too.
+- **Permissions.** agy asks before every command and before edits outside the session's
+  folders. The hub's own tools are always allowed. A command first goes through the
+  [other-agents check](#using-it); one it denies is refused. Then:
+  - a router: everything it asks is denied (it reads and posts);
+  - `bypassPermissions`: everything is allowed (`--dangerously-skip-permissions` isn't
+    used, so the other-agents check still runs);
+  - `dontAsk`: everything is denied;
+  - anything else: it asks in the thread (🔐). `acceptEdits` runs agy in its `accept-edits`
+    mode, `default` in `default`.
+- **Resume.** The first launch records agy's session id. A restart, wake or crash resumes
+  it (`session/resume`). A session agy can no longer find starts anew.
+- **Not yet.** As for Codex: background work isn't tracked, and `mmhub usage` doesn't
+  count Antigravity sessions.
+
 ## Workspace template
 
 `<workspacesDir>/workspace-template/` (by default `~/claude-workspaces/workspace-template/`)
@@ -866,7 +922,7 @@ mmhub session <stop|wake|pin|unpin> <key> [--json]     # {"ok":bool,"message":st
 mmhub session restart <key|all|workers|routers> [--now] # after the current turn, or right away
 mmhub ws list | create <name> [desc] | bind <ws> <channel-id> | unbind <channel-id> | show <name> | template
 mmhub ws mode <ws> [router|solo|inherit]                # who answers new threads: a router + workers, or one solo session
-mmhub ws agent <ws> [claude|codex|inherit] [--model M]  # what its sessions run: Claude Code or Codex
+mmhub ws agent <ws> [claude|codex|antigravity|inherit] [--model M]  # what its sessions run: Claude Code, Codex or Antigravity
 mmhub usage [<ws>] [--since 7d] [--until …] [--json]    # tokens and API-price cost, router threads against solo threads
 mmhub repo add <ws> <path|git-url> [--name n] | rm <ws> <name>
 mmhub lookup user <username> | lookup channel <team> <channel>
@@ -900,9 +956,9 @@ to the router; `thread`: they post in the thread), `idleMinutes` (`{router:30, w
 the person their own, `personal-<user id>`; false: the "which workspace?" question),
 `otherAgents` (other AI agents' commands a worker may run only when a person in its
 thread named them: `hermes`, `hermes-agent`, `codex`, `gemini`, `opencode`, `aider`,
-`openclaw`, `cursor-agent`, `qwen`; `[]` allows them all), `cleanupHours` (24: a worker with no work this long cleans up after
+`openclaw`, `cursor-agent`, `qwen`, `agy`; `[]` allows them all), `cleanupHours` (24: a worker with no work this long cleans up after
 itself, see [Lifecycle](#lifecycle); 0 = never), `busyWatchdogMinutes` (30), `routerAutocompact`, `claudeBin`, `bunBin`,
-`gitBin`, `path`, `tmuxSocket` (`mmhub`), `agent` (`claude`; or `codex`, for every session, see [Codex](#codex-instead-of-claude-code)), `codexModel` (unset: Codex's default), `codexBin`, `providers` (`["default"]`),
+`gitBin`, `path`, `tmuxSocket` (`mmhub`), `agent` (`claude`; or `codex` or `antigravity`, for every session, see [Codex](#codex-instead-of-claude-code) and [Antigravity](#antigravity-instead-of-claude-code)), `codexModel` (unset: Codex's default), `codexBin`, `antigravityModel` (unset: agy's default), `antigravityBin`, `providers` (`["default"]`),
 `providerCooldownMinutes` (`{auth:60, quota:60, rate_limit:10, errors:15, channels:360}`),
 `trigger` (`mention`; or `mention-only`, `laya`, `openrouter`, see [above](#answering-without-a-mention-laya)),
 `threadMode` (`router`; or `solo`: no router, see [Solo threads](#solo-threads-no-router)),
@@ -913,7 +969,7 @@ the bot), `openrouter` ([above](#a-hosted-judge-openrouter)), `laya`
 `decideApi` (unset: off; `{port: 8789, judge?}`, see [the decide endpoint](#the-same-judge-for-other-conversations-the-decide-endpoint)),
 `meetings` (`{idleEndMinutes: 15, startWaitMinutes: 60, maxHours: 8, contextLines: 12, capture: "off"}`, plus `egoBrowserBin`, `captionSelectors`, `captureDebug`; see [Live meetings](#live-meetings-google-meet)).
 A workspace's `workspace.json` can override models, permission mode, idle minutes,
-`providers`, `trigger`, `threadMode`, `agent` and `codexModel`, and sets which workspaces may ask it (`acceptFrom`,
+`providers`, `trigger`, `threadMode`, `agent`, `codexModel` and `antigravityModel`, and sets which workspaces may ask it (`acceptFrom`,
 [above](#other-workspaces-and-dms)).
 
 ## Providers and fallback

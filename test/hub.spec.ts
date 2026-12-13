@@ -75,7 +75,7 @@ class FakeTmux {
 
 type Post = { id: string; root_id?: string; channel_id?: string; message: string }
 
-function setup(config: Record<string, unknown> = {}, before?: (stateDir: string) => void, deps: { claudeBin?: string; codexBin?: string } = {}) {
+function setup(config: Record<string, unknown> = {}, before?: (stateDir: string) => void, deps: { claudeBin?: string; codexBin?: string; agyBin?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mmhub-hub-'))
   const p = paths(join(dir, 'state'))
   mkdirSync(p.sessions, { recursive: true })
@@ -369,6 +369,91 @@ describe('Codex workers', () => {
     await until('the notice', () => posts.some(x => x.message.includes("Couldn't start")))
     expect(posts.find(x => x.message.includes("Couldn't start"))!.message).toContain('Codex: codex app-server: Not logged in')
     // A Claude provider isn't blamed for it.
+    expect(hub.providerHealth('default')).toBeUndefined()
+  }, T)
+})
+
+describe('Antigravity sessions', () => {
+  const specOf = (tmux: FakeTmux, i: number) => {
+    const argv = tmux.launches[i]!.argv
+    expect(argv.slice(0, 2)).toEqual([process.execPath, join(import.meta.dir, '..', 'src', 'antigravity', 'driver.ts')])
+    return JSON.parse(readFileSync(argv[2]!, 'utf8'))
+  }
+
+  test('on Antigravity, a worker runs the Antigravity driver; its task, turn end and resume go through it', async () => {
+    const { hub, tmux, w, p } = setup({ agent: 'antigravity' }, undefined, { agyBin: '/usr/local/bin/agy' })
+    const rkey = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'thread two' })
+    const res = JSON.parse(await handleCall(hub, rkey, 'delegate', { new_worker: { title: 'Fixer', summary: 'fixes things' }, task: 'fix the login bug', effort: 'max' }))
+    const key = res.worker_id as string
+    expect(hub.store.session(key)).toMatchObject({ agent: 'antigravity', model: 'antigravity' })
+    const spec = specOf(tmux, 0)
+    const row = hub.store.session(key)!
+    expect(spec).toMatchObject({
+      key, role: 'worker', agyBin: '/usr/local/bin/agy', cwd: row.cwd, mode: 'accept-edits', asks: 'ask',
+      additionalDirectories: [join(w.dir, 'knowledge'), join(w.dir, 'inbox')],
+      effortFile: join(p.sessions, key, 'effort'), stateFile: join(p.sessions, key, 'antigravity-state'),
+    })
+    expect(spec.resumeSession).toBeUndefined()
+    const mmhub = spec.mcpServers.find((s: { name: string }) => s.name === 'mmhub')
+    expect(mmhub.env).toEqual(expect.arrayContaining([{ name: 'MMHUB_SESSION_KEY', value: key }, { name: 'MMHUB_TOOLS_ONLY', value: '1' }]))
+    expect(spec.systemPrompt).toContain('worker "Fixer"')
+    expect(tmux.launches[0]!.env).toMatchObject({ MMHUB_SESSION_KEY: key, MMHUB_ROLE: 'worker' })
+
+    const b = await connect(hub, tmux, key, 1)
+    await until('the task', () => b.got.length === 1)
+    expect(b.got[0]!.meta.task_id).toBe(String(res.task_id))
+    expect(hub.effortOf(key)).toBe('max')
+    expect(hub.hookContext(rkey)).toContain('Workers run a full Antigravity')
+
+    // Its SessionStart names agy's session; a Stop ends the task.
+    await hub.enqueue(() => hub.applyHook({ t: 'hook', key, event: 'SessionStart', session_id: 'agy-session-1' }))
+    await hook(hub, key, 'Stop')
+    expect(hub.store.task(res.task_id)!.state).toBe('ended')
+    expect(hub.store.session(key)).toMatchObject({ status: 'idle', turns: 1, sessionId: 'agy-session-1' })
+
+    // A restart resumes that session; Antigravity isn't moved between the workspace's Claude providers.
+    const r = await hub.enqueue(() => hub.restart(key))
+    expect(r.state).toBe('restarted')
+    await connect(hub, tmux, key, 2)
+    expect(specOf(tmux, 1).resumeSession).toBe('agy-session-1')
+    expect(hub.providerOf(key)).toBe('antigravity')
+    expect(await hub.enqueue(() => hub.rebalanceProviders())).toBe(0)
+  }, T)
+
+  test('a router denies whatever agy asks, at low effort; a workspace moves from Codex to Antigravity with its model', async () => {
+    const { hub, tmux, w } = setup({ agent: 'codex' }, undefined, { codexBin: '/usr/local/bin/codex', agyBin: '/usr/local/bin/agy' })
+    const ws = setWorkspaceAgent(hub.cfg, w.name, 'antigravity', 'gemini-4-neon')
+    expect(effective(hub.cfg, ws)).toMatchObject({ agent: 'antigravity', antigravityModel: 'gemini-4-neon' })
+    expect(ws.codexModel).toBeUndefined()
+    hub.reloadConfig()
+    const router = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: hub.ws(w.name)!, label: 'routed' })
+    expect(hub.store.session(router)).toMatchObject({ agent: 'antigravity', model: 'gemini-4-neon' })
+    await hub.enqueue(() => hub.deliver(router, 'hi', { chat_id: 'C1', thread_id: 'T2', message_id: 'M0' }))
+    const spec = specOf(tmux, 0)
+    expect(spec).toMatchObject({ key: router, role: 'router', model: 'gemini-4-neon', cwd: w.dir, mode: 'default', asks: 'deny', defaultEffort: 'low' })
+    expect(spec.systemPrompt).toContain('# Role: thread router')
+    const b = await connect(hub, tmux, router, 1)
+    await until('the message', () => b.got.length === 1)
+  }, T)
+
+  test("without an agy CLI, an Antigravity worker can't start and its thread is told how to fix it", async () => {
+    const { hub, tmux, w, posts } = setup({ agent: 'antigravity' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    expect(await hub.enqueue(() => hub.ensureStarted(key))).toBe('failed')
+    expect(tmux.launches.length).toBe(0)
+    expect(posts.at(-1)!.message).toContain('no `agy` CLI')
+  }, T)
+
+  test('a driver that could not start leaves why, and the thread hears it', async () => {
+    const { hub, tmux, w, posts, p } = setup({ agent: 'antigravity' }, undefined, { agyBin: '/usr/local/bin/agy' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    await hub.enqueue(() => hub.ensureStarted(key))
+    writeFileSync(join(p.sessions, key, 'antigravity-error'), "agy couldn't start a session: Authentication required\n")
+    tmux.alive.delete(tmuxName(key)) // the driver exited
+    await until('the notice', () => posts.some(x => x.message.includes("Couldn't start")))
+    expect(posts.find(x => x.message.includes("Couldn't start"))!.message).toContain("Antigravity: agy couldn't start a session: Authentication required")
     expect(hub.providerHealth('default')).toBeUndefined()
   }, T)
 })

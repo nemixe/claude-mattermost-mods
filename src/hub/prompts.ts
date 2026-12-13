@@ -6,7 +6,7 @@
 
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import type { Agent } from '../shared/ipc'
+import { AGENT_NAMES, type Agent } from '../shared/ipc'
 import type { WorkerRow } from './store'
 import { judged, type Trigger } from './config'
 import type { Skill } from './skills'
@@ -219,7 +219,7 @@ When a hub owner asks you to add a repo to the workspace (a folder on this machi
 Workers (call list_workers for live status):
 ${workers}
 
-What workers can do that you can't: you only read Mattermost and the files here, with no logins. Workers run a full ${o.agent === 'codex' ? 'Codex' : 'Claude Code'} on this machine: commands, web pages and logged-in services with the accounts this machine has (a Google Sheet, a dashboard, an API), files, and the skills below. Delegate anything that needs one of those, naming the skill when one fits. Never decide from your own try that a link, file or service is out of reach, and never tell a person something can't be done or accessed before a worker has tried.
+What workers can do that you can't: you only read Mattermost and the files here, with no logins. Workers run a full ${AGENT_NAMES[o.agent ?? 'claude']} on this machine: commands, web pages and logged-in services with the accounts this machine has (a Google Sheet, a dashboard, an API), files, and the skills below. Delegate anything that needs one of those, naming the skill when one fits. Never decide from your own try that a link, file or service is out of reach, and never tell a person something can't be done or accessed before a worker has tried.
 Skills workers have (the bot's accounts and access come with them):
 ${skills}
 

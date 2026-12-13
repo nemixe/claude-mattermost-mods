@@ -8,7 +8,7 @@
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { isEffort, type ClientMsg, type Effort, type HookEvent, type HubMsg, type Role } from '../shared/ipc'
+import { AGENT_NAMES, isEffort, type ClientMsg, type Effort, type HookEvent, type HubMsg, type Role } from '../shared/ipc'
 import type { Paths } from '../shared/paths'
 import { ROOT } from '../shared/paths'
 import type { HubSnapshot, CloseReason, ProviderLink, WorkspaceProvider } from '../shared/snapshot'
@@ -18,6 +18,7 @@ import { authStatusInTmux, type AuthStatus } from './authcheck'
 import { BackgroundTasks, type BackgroundTask } from './background'
 import type { HubConfig } from './config'
 import { codexBusy, codexDriverArgv, codexFiles, writeCodexSpec } from './codex'
+import { antigravityDriverArgv, antigravityFiles, writeAntigravitySpec } from './antigravity'
 import { DecideApi } from './decideapi'
 import { meetingNote, meetingRoutes, meetingSessionNote, sweepMeetings } from './meetings'
 import { loadConfig } from './config'
@@ -120,6 +121,8 @@ export type HubDeps = {
   claudeBin: string
   /** The codex CLI, when there is one (Codex sessions can't start without it). */
   codexBin?: string
+  /** The agy CLI, when there is one (Antigravity sessions can't start without it). */
+  agyBin?: string
   bunBin: string
   version: string
   cliPath: string
@@ -662,12 +665,14 @@ export class Hub {
 
   /**
    * What a session runs, and on which model: every session of a workspace runs its agent
-   * (effective().agent). On Codex they all use codexModel; on Claude Code a router uses
-   * routerModel, the rest (workers, solo thread and meeting sessions) workerModel.
+   * (effective().agent). On Codex they all use codexModel, on Antigravity antigravityModel;
+   * on Claude Code a router uses routerModel, the rest (workers, solo thread and meeting
+   * sessions) workerModel.
    */
-  runsOn(w: Workspace, role: Role, solo: boolean): { model: string; agent?: 'codex' } {
+  runsOn(w: Workspace, role: Role, solo: boolean): { model: string; agent?: 'codex' | 'antigravity' } {
     const eff = effective(this.cfg, w)
     if (eff.agent === 'codex') return { model: eff.codexModel ?? 'codex', agent: 'codex' }
+    if (eff.agent === 'antigravity') return { model: eff.antigravityModel ?? 'antigravity', agent: 'antigravity' }
     return { model: role === 'router' && !solo ? eff.routerModel : eff.workerModel }
   }
 
@@ -769,6 +774,7 @@ export class Hub {
       forceFresh = true
     }
     if (row.agent === 'codex') return this.startCodexSession(key, row, w, forceFresh)
+    if (row.agent === 'antigravity') return this.startAntigravitySession(key, row, w, forceFresh)
     const l = this.liveOf(key)
 
     // The workspace's active provider: the first usable one in its chain that isn't resting.
@@ -891,6 +897,53 @@ export class Hub {
     })
   }
 
+  /**
+   * An Antigravity session: its pane runs the Antigravity driver (src/antigravity/driver.ts),
+   * which runs `agy acp` and is the session's connection to the hub. agy runs on its own
+   * sign-in (`agy login`), not on the workspace's Claude providers. Call on the chain.
+   */
+  private async startAntigravitySession(key: string, row: SessionRow, w: Workspace, forceFresh: boolean): Promise<boolean> {
+    const agyBin = this.cfg.antigravityBin ?? this.deps.agyBin
+    if (!agyBin) {
+      log('lifecycle', `${key}: no agy CLI (PATH, or antigravityBin in config.json)`)
+      this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
+      const msg = `⚠️ **${this.label(key)}** can't start: it runs Antigravity and the hub found no \`agy\` CLI. An owner can install it (or set \`antigravityBin\` in the hub's config.json), then \`!wake ${key}\`.`
+      for (const t of this.threadsNeeding(key)) await this.notice(t, msg)
+      return false
+    }
+    const eff = effective(this.cfg, w)
+    const worker = this.store.worker(key)
+    const title = worker?.title ?? key
+    const solo = row.role === 'router' && !!row.solo
+    // A router reads and posts: whatever agy asks for is denied, at routerArgs' effort (low).
+    const readOnly = row.role === 'router' && !solo
+    // An ACP session to resume once a turn ran: its id came back with SessionStart (applyHook keeps it as sessionId).
+    const plan = !forceFresh && row.turns > 0
+      ? { mode: 'resume' as const, sessionId: row.sessionId }
+      : { mode: 'fresh' as const, sessionId: row.sessionId, lostContext: forceFresh && row.turns > 0 }
+    if (plan.mode === 'fresh' && row.turns > 0) this.store.patchSession(key, { turns: 0 })
+    for (const d of [join(w.dir, 'inbox'), join(w.dir, 'knowledge'), row.cwd]) mkdirSync(d, { recursive: true })
+    const { specFile } = writeAntigravitySpec({
+      paths: this.p, key, role: row.role, workspace: w, cwd: row.cwd, agyBin, bunBin: this.deps.bunBin, root: ROOT,
+      prompt: solo ? soloPrompt(w.name, personalityOf(this.cfg, w)?.text, key) : readOnly ? routerPrompt(w.name, personalityOf(this.cfg, w)?.text) : worker?.direct ? directPrompt(w.name, title, key) : workerPrompt(w.name, title, key),
+      permissionMode: eff.workerPermissionMode,
+      reports: this.cfg.workerReports,
+      ...(worker?.direct ? { direct: true } : {}),
+      ...(solo ? { solo: true } : {}),
+      ...(readOnly ? { readOnly: true, defaultEffort: effortArg(this.cfg.routerArgs) ?? 'low' } : {}),
+      ...(eff.antigravityModel ? { model: eff.antigravityModel } : {}),
+      ...(plan.mode === 'resume' ? { resumeSession: row.sessionId } : {}),
+    })
+    const l = this.liveOf(key)
+    l.provider = 'antigravity'
+    this.store.set(`provider:${key}`, 'antigravity')
+    return this.spawnPane(key, row, {
+      argv: antigravityDriverArgv({ bunBin: this.deps.bunBin, root: ROOT, specFile }), folders: [], plan,
+      env: this.claudeEnv(),
+      what: `${solo ? 'solo router' : row.role}, antigravity${eff.antigravityModel ? ` ${eff.antigravityModel}` : ''}, ${w.name}`,
+    })
+  }
+
   /** Start the session's pane (tmux) with `argv`; watchStartup takes it from there. Call on the chain. */
   private async spawnPane(key: string, row: SessionRow, o: { argv: string[]; env: Record<string, string>; folders: string[]; plan: { mode: 'resume' | 'fresh'; lostContext?: boolean }; what: string }): Promise<boolean> {
     const l = this.liveOf(key)
@@ -929,9 +982,9 @@ export class Hub {
     const l = this.liveOf(key)
     const name = tmuxName(key)
     const since = l.spawnedAt
-    // A Codex session's driver says hello once Codex runs, and asks nothing on screen: Claude Code's screens don't apply.
-    const codex = this.store.session(key)?.agent === 'codex'
-    const screenProblem = codex ? () => undefined : startupProblem
+    // A driven session's driver (Codex, Antigravity) says hello once its CLI runs, and asks nothing on screen: Claude Code's screens don't apply.
+    const driven = !!this.store.session(key)?.agent
+    const screenProblem = driven ? () => undefined : startupProblem
     // No "resuming…" post: "typing…" shows once the session runs (keepTyping).
     let outcome = await shepherd(this.tmux, name, () => l.helloAt >= since, {
       folders,
@@ -940,7 +993,7 @@ export class Hub {
     })
     let problem: ReturnType<typeof startupProblem>
     if (outcome === 'ready') {
-      if (!codex) await waitForCalm(this.tmux, name)
+      if (!driven) await waitForCalm(this.tmux, name)
       await Bun.sleep(800)
       // The bridge connects even where Claude Code drops channel messages (third-party
       // providers, org policy) or wants a sign-in first: the screen tells.
@@ -957,8 +1010,9 @@ export class Hub {
     }
     const screen = await this.tmux.capture(name)
     problem ??= screenProblem(screen)
-    // The driver leaves why it couldn't start (codex missing, not signed in, …): its pane is gone by then.
-    const codexWhy = codex ? this.codexError(key) : undefined
+    // The driver leaves why it couldn't start (the CLI missing, not signed in, …): its pane is gone by then.
+    const agent = this.store.session(key)?.agent
+    const driverWhy = agent ? this.driverError(key) : undefined
     const asked = askedFolder(screen)
     if (asked) log('lifecycle', `${key}: it asks to add ${asked}; this launch passed ${folders.join(', ') || 'no folders'}`)
     log('lifecycle', `${key}: startup ${outcome}${problem ? ` (${problem.reason})` : ''}\n${redact(screen.split('\n').filter(Boolean).slice(-15).join('\n'))}`)
@@ -974,7 +1028,7 @@ export class Hub {
         if (await this.startSession(key, true)) return
       }
       this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
-      const why = problem ? `on provider \`${this.providerOf(key)}\`: ${problem.reason}` : codexWhy ? `Codex: ${codexWhy}` : outcome
+      const why = problem ? `on provider \`${this.providerOf(key)}\`: ${problem.reason}` : driverWhy ? `${AGENT_NAMES[agent!]}: ${driverWhy}` : outcome
       const msg = `⚠️ Couldn't start **${this.label(key)}** (${why}), so this is on hold. An owner can retry with \`!wake ${key}\`.`
       for (const t of this.threadsNeeding(key)) await this.notice(t, msg)
     })
@@ -1467,16 +1521,24 @@ export class Hub {
     }
   }
 
-  /** Whether a turn runs: Claude Code's screen says so; a Codex session's driver writes it down. */
+  /** A driven session's files (its driver's state and error), by its agent. */
+  private driverFiles(key: string): { state: string; error: string } | undefined {
+    const agent = this.store.session(key)?.agent
+    const f = sessionFiles(this.p, key)
+    return agent === 'codex' ? codexFiles(f) : agent === 'antigravity' ? antigravityFiles(f) : undefined
+  }
+
+  /** Whether a turn runs: Claude Code's screen says so; a driven session's driver (Codex, Antigravity) writes it down. */
   private async looksBusy(key: string): Promise<boolean> {
-    if (this.store.session(key)?.agent === 'codex') return codexBusy(codexFiles(sessionFiles(this.p, key)).state)
+    const f = this.driverFiles(key)
+    if (f) return codexBusy(f.state)
     return looksBusy(await this.tmux.capture(tmuxName(key)))
   }
 
-  /** Why a Codex session's driver couldn't start, if it said. */
-  private codexError(key: string): string | undefined {
+  /** Why a driven session's driver couldn't start, if it said. */
+  private driverError(key: string): string | undefined {
     try {
-      return redact(readFileSync(codexFiles(sessionFiles(this.p, key)).error, 'utf8').trim()).slice(0, 300) || undefined
+      return redact(readFileSync(this.driverFiles(key)!.error, 'utf8').trim()).slice(0, 300) || undefined
     } catch {
       return undefined
     }
@@ -1550,6 +1612,7 @@ export class Hub {
       l.failures = 0
       const why = kind === 'fatal' ? ' Not retrying automatically — this needs a person.'
         : kind === 'auth' && this.store.session(key)?.agent === 'codex' ? ' Not retrying automatically — Codex needs signing in again on the hub\'s machine (`codex login`).'
+        : kind === 'auth' && this.store.session(key)?.agent === 'antigravity' ? ' Not retrying automatically — Antigravity needs signing in again on the hub\'s machine (`agy login`).'
         : kind === 'auth' ? ` Not retrying automatically — provider \`${this.providerOf(key)}\` needs signing in again (check it with \`mmhub provider check ${this.providerOf(key)}\`), or the workspace needs another provider.`
         : attempt > 1 ? ` Gave up after ${attempt} tries.` : ''
       log('lifecycle', `${key}: turn failed (${kind}): ${what}`)
@@ -1563,8 +1626,8 @@ export class Hub {
     // Short blips fix themselves and aren't worth a post; a long wait is.
     const say = noticeForRetry(kind, attempt)
     if (say === 'rate_limit') await this.notice(thread, `⏸ **${label}** is rate-limited (${what}). It carries on by itself; next try in ${fmtAge(delay)}.`)
-    else if (say === 'quota') await this.notice(thread, this.store.session(key)?.agent === 'codex'
-      ? `⏸ **${label}** is out of Codex usage (${what}). It carries on by itself; next try in ${fmtAge(delay)}.`
+    else if (say === 'quota') await this.notice(thread, this.store.session(key)?.agent
+      ? `⏸ **${label}** is out of ${AGENT_NAMES[this.store.session(key)!.agent!]} usage (${what}). It carries on by itself; next try in ${fmtAge(delay)}.`
       : `⏸ **${label}** is out of usage or credit on provider \`${this.providerOf(key)}\` (${what}), and the workspace has no other provider ready. It carries on by itself; next try in ${fmtAge(delay)}.`)
     else if (say === 'persistent') await this.notice(thread, `⚠️ **${label}** keeps hitting API errors (${what}). Still retrying; next try in ${fmtAge(delay)}.`)
   }

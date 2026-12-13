@@ -35,12 +35,14 @@ export type WorkspaceManifest = {
   routerModel?: string
   workerModel?: string
   workerPermissionMode?: string
-  /** The CLI every session here runs ("claude" or "codex"). Unset: config.json `agent`. */
+  /** The CLI every session here runs ("claude", "codex" or "antigravity"). Unset: config.json `agent`. */
   agent?: Agent
   /** Its name before `agent`: still read, and dropped when the agent is set. */
   workerAgent?: Agent
   /** The model this workspace's Codex sessions use. Unset: config.json `codexModel`, else Codex's default. */
   codexModel?: string
+  /** The model this workspace's Antigravity sessions use. Unset: config.json `antigravityModel`, else agy's default. */
+  antigravityModel?: string
   idleMinutes?: Partial<IdleMinutes>
   /** Hours a worker may go without activity before its cleanup job (else config.json's; 0 = never). */
   cleanupHours?: number
@@ -387,14 +389,19 @@ export function setWorkspaceThreadMode(cfg: HubConfig, wsName: string, mode: Thr
   return w
 }
 
-/** Set the CLI a workspace's sessions run (and, for Codex, their model); undefined goes back to config.json's. */
-export function setWorkspaceAgent(cfg: HubConfig, wsName: string, agent: Agent | undefined, codexModel?: string | null): Workspace {
+/**
+ * Set the CLI a workspace's sessions run; undefined goes back to config.json's. `model`
+ * (null: back to config.json's) is the model of `modelOf`'s CLI (default: `agent`'s),
+ * Codex's or Antigravity's: Claude Code's are routerModel and workerModel.
+ */
+export function setWorkspaceAgent(cfg: HubConfig, wsName: string, agent: Agent | undefined, model?: string | null, modelOf: Agent | undefined = agent): Workspace {
   const w = manifestOf(cfg, wsName)
   delete w.workerAgent
   if (agent) w.agent = agent
   else delete w.agent
-  if (codexModel) w.codexModel = codexModel
-  else if (codexModel === null) delete w.codexModel
+  const field = modelOf === 'codex' ? 'codexModel' : modelOf === 'antigravity' ? 'antigravityModel' : undefined
+  if (field && model) w[field] = model
+  else if (field && model === null) delete w[field]
   saveManifest(w)
   return w
 }
@@ -508,6 +515,7 @@ export function effective(cfg: HubConfig, w: Workspace) {
     workerPermissionMode: w.workerPermissionMode ?? cfg.workerPermissionMode,
     agent: (isAgent(w.agent) ? w.agent : isAgent(w.workerAgent) ? w.workerAgent : cfg.agent) as Agent,
     codexModel: (typeof w.codexModel === 'string' && w.codexModel.trim()) || cfg.codexModel,
+    antigravityModel: (typeof w.antigravityModel === 'string' && w.antigravityModel.trim()) || cfg.antigravityModel,
     idleMinutes: { ...cfg.idleMinutes, ...(w.idleMinutes ?? {}) } as IdleMinutes,
     cleanupHours: hours(w.cleanupHours) ?? cfg.cleanupHours,
     trigger: (isTrigger(w.trigger) ? w.trigger : cfg.trigger) as Trigger,

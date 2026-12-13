@@ -22,9 +22,10 @@
  *   mmhub ws mode <ws> [router|solo|inherit]
  *                                   who answers the workspace's new threads: a router that hands work to workers
  *                                   (router), or one session per thread that does the work itself (solo, no router)
- *   mmhub ws agent <ws> [claude|codex|inherit] [--model <codex model>|--model inherit]
- *                                   the CLI the workspace's new workers run: Claude Code (claude) or OpenAI's
- *                                   Codex (codex, on the machine's own `codex login`); routers stay on Claude Code
+ *   mmhub ws agent <ws> [claude|codex|antigravity|inherit] [--model <model>|--model inherit]
+ *                                   the CLI every session of the workspace runs: Claude Code (claude), OpenAI's
+ *                                   Codex (codex, on the machine's own `codex login`) or Google's Antigravity CLI
+ *                                   (antigravity, agy, on its own `agy login`); --model is Codex's or Antigravity's
  *   mmhub ws trigger <ws> [mention|mention-only|laya|openrouter|inherit]
  *                                   which replies in the bot's threads reach it: all (mention), only those that
  *                                   @mention it (mention-only), or in threads it follows, those a judge (Laya, or a
@@ -101,7 +102,7 @@ import { randomBytes } from 'crypto'
 import { existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
-import { isAgent, roundTrip, type HubMsg } from './shared/ipc'
+import { isAgent, roundTrip, type Agent as SessionAgent, type HubMsg } from './shared/ipc'
 import { DEFAULT_LAYA, DEFAULT_TRIGGER_MD, layaReady, loadTrigger, triggerFile, type LayaCall, type LayaConfig, type ServeConfig } from './hub/laya'
 import { DEFAULT_SERVE_PORT, DEFAULT_UNLOAD_MINUTES, installed, installedVersion, LAYA_PACKAGE, LAYA_PYTHON, SERVE_MODELS, SERVE_SESSION, serveEnv, serveKey, servePaths, startServe, warmUp } from './hub/layaserve'
 import { fmtLocal, hubTimezone, minGapMinutes, nextRun, parseSchedule, validTimezone } from './hub/cron'
@@ -545,7 +546,7 @@ async function ws(): Promise<never> {
     }
     case 'agent': {
       const w = a1 ? loadWorkspace(cfg, a1) : undefined
-      const usage = 'usage: mmhub ws agent <workspace> [claude|codex|inherit] [--model <codex model>|--model inherit]'
+      const usage = 'usage: mmhub ws agent <workspace> [claude|codex|antigravity|inherit] [--model <codex or antigravity model>|--model inherit]'
       const own = (x: { agent?: string; workerAgent?: string }) => x.agent ?? x.workerAgent
       if (!w) out(false, a1 ? `no workspace ${a1}` : usage)
       const args = [...rest]
@@ -556,9 +557,14 @@ async function ws(): Promise<never> {
       if (want === undefined && model === undefined) out(true, `workspace ${w.name}: its sessions run ${agentText(effective(cfg, w))}${own(w) ? '' : ' (from config.json)'}`)
       if (want !== undefined && want !== 'inherit' && !isAgent(want)) out(false, usage)
       const before = effective(cfg, w).agent
-      const agent = want === undefined ? own(w) : want === 'inherit' ? undefined : want
-      const after = effective(cfg, setWorkspaceAgent(cfg, w.name, agent as 'claude' | 'codex' | undefined, model === 'inherit' ? null : model))
-      const note = after.agent === 'codex' && !(cfg.codexBin ?? Bun.which('codex', { PATH: cfg.path ?? process.env.PATH })) ? '. Warning: no codex CLI on the hub\'s PATH (install it, or set codexBin in config.json)' : ''
+      const agent = (want === undefined ? own(w) : want === 'inherit' ? undefined : want) as SessionAgent | undefined
+      // --model is the model of the CLI the workspace runs after this: Codex's or Antigravity's.
+      const modelOf = agent ?? cfg.agent
+      if (model !== undefined && modelOf === 'claude') out(false, `--model is a Codex or Antigravity model; Claude Code's are routerModel and workerModel (mmhub ws show ${w.name})`)
+      const after = effective(cfg, setWorkspaceAgent(cfg, w.name, agent, model === 'inherit' ? null : model, modelOf))
+      const which = (bin: string) => Bun.which(bin, { PATH: cfg.path ?? process.env.PATH })
+      const note = after.agent === 'codex' && !(cfg.codexBin ?? which('codex')) ? '. Warning: no codex CLI on the hub\'s PATH (install it, or set codexBin in config.json)'
+        : after.agent === 'antigravity' && !(cfg.antigravityBin ?? which('agy')) ? '. Warning: no agy CLI on the hub\'s PATH (install Antigravity\'s CLI, or set antigravityBin in config.json)' : ''
       const live = (await hubRunning()) ? await controlOp('reload').then(r => r.ok, () => false) : false
       const moved = after.agent === before ? '' : live ? ' Sessions that run the other move over, each after its current turn, starting a new conversation.' : ' Sessions that run the other move over when they next start, starting a new conversation.'
       out(true, `workspace ${w.name}: its sessions (routers, workers, solo and meeting sessions) run ${agentText(after)}.${moved}${note}`)
@@ -604,11 +610,14 @@ async function ws(): Promise<never> {
   }
 }
 
-/** What a thread mode means, in a line. */
-function agentText(e: { agent: string; codexModel?: string }): string {
-  return e.agent === 'codex' ? `Codex (${e.codexModel ?? "Codex's default model"})` : 'Claude Code'
+/** What a workspace's sessions run, in a few words. */
+function agentText(e: { agent: string; codexModel?: string; antigravityModel?: string }): string {
+  if (e.agent === 'codex') return `Codex (${e.codexModel ?? "Codex's default model"})`
+  if (e.agent === 'antigravity') return `Antigravity (${e.antigravityModel ?? "agy's default model"})`
+  return 'Claude Code'
 }
 
+/** What a thread mode means, in a line. */
 function modeText(mode: 'router' | 'solo'): string {
   return mode === 'solo'
     ? 'solo — one session per thread (the worker model, all tools, its own worktrees) answers and does the work itself; no router'

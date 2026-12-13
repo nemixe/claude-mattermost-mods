@@ -1,6 +1,6 @@
 ---
 name: workspace
-description: Manage Mattermost hub workspaces — create one, bind channels to it, add or remove repos, edit its CLAUDE.md and knowledge, give the bot a personality there (ROUTER.md, like a Hermes SOUL.md), set per-workspace models, idle timeouts and Claude Code providers (its own login or key, with fallback), choose which other workspaces may send it requests, let the Laya model decide when the bot answers without an @mention (TRIGGER.md rules) or a hosted model through OpenRouter (trigger openrouter), or have it answer only when @mentioned (mention-only), set up scheduled jobs (recurring instructions to its router, "cron"), run its threads without routers (solo mode, e.g. to A/B test what routers cost), make its sessions run OpenAI's Codex instead of Claude Code, compare what its sessions cost (usage report), see its sessions. Use when the user asks to create a workspace, set or change the bot's personality, voice or tone, connect a channel or repo, give a workspace its own Claude login or API key, set its fallback providers, limit which workspaces can ask it, make the bot answer without being mentioned, make it answer only when mentioned (stop replying to every message in its threads), use an OpenRouter model to decide when it answers, edit its trigger rules, schedule recurring work or a cron job for the bot, turn routers off or on for a workspace (one session per thread instead of a router plus workers), use Codex (or Claude again) for a workspace, see what its sessions cost or compare router and solo threads (usage, tokens), or change how a workspace's sessions run.
+description: Manage Mattermost hub workspaces — create one, bind channels to it, add or remove repos, edit its CLAUDE.md and knowledge, give the bot a personality there (ROUTER.md, like a Hermes SOUL.md), set per-workspace models, idle timeouts and Claude Code providers (its own login or key, with fallback), choose which other workspaces may send it requests, let the Laya model decide when the bot answers without an @mention (TRIGGER.md rules) or a hosted model through OpenRouter (trigger openrouter), or have it answer only when @mentioned (mention-only), set up scheduled jobs (recurring instructions to its router, "cron"), run its threads without routers (solo mode, e.g. to A/B test what routers cost), make its sessions run OpenAI's Codex or Google's Antigravity CLI (agy) instead of Claude Code, compare what its sessions cost (usage report), see its sessions. Use when the user asks to create a workspace, set or change the bot's personality, voice or tone, connect a channel or repo, give a workspace its own Claude login or API key, set its fallback providers, limit which workspaces can ask it, make the bot answer without being mentioned, make it answer only when mentioned (stop replying to every message in its threads), use an OpenRouter model to decide when it answers, edit its trigger rules, schedule recurring work or a cron job for the bot, turn routers off or on for a workspace (one session per thread instead of a router plus workers), use Codex or Antigravity (or Claude again) for a workspace, see what its sessions cost or compare router and solo threads (usage, tokens), or change how a workspace's sessions run.
 user-invocable: true
 allowed-tools:
   - Read
@@ -27,7 +27,7 @@ A workspace is a folder `<workspacesDir>/<name>/` (default `~/claude-workspaces`
 
 | path | what |
 | --- | --- |
-| `workspace.json` | `{name, description, baseRef?, repos:[{name,path}], routerModel?, workerModel?, workerPermissionMode?, agent?, codexModel?, idleMinutes?:{router,worker}, cleanupHours?, providers?:[…], acceptFrom?:[…], trigger?, threadMode?}` |
+| `workspace.json` | `{name, description, baseRef?, repos:[{name,path}], routerModel?, workerModel?, workerPermissionMode?, agent?, codexModel?, antigravityModel?, idleMinutes?:{router,worker}, cleanupHours?, providers?:[…], acceptFrom?:[…], trigger?, threadMode?}` |
 | `CLAUDE.md` | instructions every session in the workspace loads |
 | `ROUTER.md` | optional: the bot's personality in this workspace, like Hermes Agent's SOUL.md: who it is and how it sounds (character, voice, values, preferences). It opens the prompt of its routers and solo thread sessions word for word, above their role's built-in way of working; workers don't get it. Else config.json `routerPersona`, else none |
 | `knowledge/` | shared notes: routers read them, workers add to them |
@@ -87,7 +87,7 @@ Arguments passed: `$ARGUMENTS`
   `solo` and leave a comparable one on `router`. `inherit` goes back to config.json
   `threadMode`. Run `mmhub ws mode <ws> <mode>`; without a mode it shows the current one.
   Solo sessions count toward `maxLiveRouters` and close after `idleMinutes.router`.
-- **`agent <workspace> [claude|codex|inherit] [--model <codex model>|--model inherit]`**:
+- **`agent <workspace> [claude|codex|antigravity|inherit] [--model <model>|--model inherit]`**:
   what all of the workspace's sessions run: routers, workers, solo thread and meeting
   sessions. `claude` (default) is Claude Code. `codex` is OpenAI's Codex, run by the hub's
   Codex driver through `codex app-server`, on the machine's own Codex login: check
@@ -98,7 +98,15 @@ Arguments passed: `$ARGUMENTS`
   one when it next starts), each starting a new conversation: say so. Run
   `mmhub ws agent <ws> <agent>`; without an agent it shows the current one. `inherit`
   goes back to config.json `agent`. The first Codex session trusts the hub's command
-  check (a hook) in `~/.codex/config.toml`: say so. Codex sessions don't show in
+  check (a hook) in `~/.codex/config.toml`: say so. `antigravity` is Google's Antigravity
+  CLI, run by the hub's Antigravity driver through `agy acp`, on the machine's own agy
+  sign-in: check `agy models` lists models first, and tell the user to run `agy login` if
+  it doesn't. `--model` is then agy's model (`agy models` lists them, e.g. `gemini-4-neon`
+  or `gemini-4-neon-high`); unset means agy's default. Antigravity routers deny whatever
+  agy asks; the rest follow `workerPermissionMode`, asking in the thread (🔐) for commands
+  and for edits outside their folders. `--model` always sets the model of the agent the
+  workspace runs after the change, and is refused for Claude Code (its models are
+  `routerModel`/`workerModel`). Codex and Antigravity sessions don't show in
   `mmhub usage`, and their background work isn't tracked.
 - **`usage [<workspace>]`**: what the sessions cost, to compare the two modes. Run
   `mmhub usage [<ws>] [--since 7d|24h|2026-11-01] [--until …]` (default: the last 7 days)

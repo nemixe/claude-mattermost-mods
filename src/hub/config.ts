@@ -102,13 +102,16 @@ export type HubConfig = {
   workerPermissionMode: string
   /**
    * The CLI every session runs — routers, workers, solo thread and meeting sessions:
-   * "claude" (Claude Code, default) or "codex" (OpenAI's Codex, driven through its
-   * app-server: src/codex/driver.ts). A session made under the other starts anew on this
-   * one. (Read from `workerAgent` too, its name before.)
+   * "claude" (Claude Code, default), "codex" (OpenAI's Codex, driven through its
+   * app-server: src/codex/driver.ts) or "antigravity" (Google's Antigravity CLI, agy,
+   * driven through its ACP server: src/antigravity/driver.ts). A session made under
+   * another starts anew on this one. (Read from `workerAgent` too, its name before.)
    */
   agent: Agent
   /** The model every Codex session uses; unset: Codex's own default (its config.toml). */
   codexModel?: string
+  /** The model every Antigravity session uses (as `agy models` names it); unset: agy's own default. */
+  antigravityModel?: string
   idleMinutes: IdleMinutes
   maxLiveRouters: number
   maxLiveWorkers: number
@@ -141,6 +144,8 @@ export type HubConfig = {
   claudeBin?: string
   /** The codex CLI for Codex sessions; unset: `codex` on PATH. */
   codexBin?: string
+  /** The agy CLI for Antigravity sessions; unset: `agy` on PATH. */
+  antigravityBin?: string
   bunBin?: string
   gitBin?: string
   /** PATH for spawned sessions (recorded from the login shell at configure/install time). */
@@ -207,7 +212,7 @@ export const DEFAULT_CONFIG: HubConfig = {
   announceClose: false,
   cleanupHours: 24,
   personalWorkspaces: true,
-  otherAgents: ['hermes', 'hermes-agent', 'codex', 'gemini', 'opencode', 'aider', 'openclaw', 'cursor-agent', 'qwen'],
+  otherAgents: ['hermes', 'hermes-agent', 'codex', 'gemini', 'opencode', 'aider', 'openclaw', 'cursor-agent', 'qwen', 'agy'],
   busyWatchdogMinutes: 30,
   disablePlugins: [],
   tmuxSocket: 'mmhub',
@@ -232,6 +237,7 @@ export function loadConfig(file: string): HubConfig {
     threadMode: isThreadMode(raw.threadMode) ? raw.threadMode : DEFAULT_CONFIG.threadMode,
     agent: isAgent(raw.agent) ? raw.agent : isAgent((raw as { workerAgent?: unknown }).workerAgent) ? (raw as { workerAgent: Agent }).workerAgent : DEFAULT_CONFIG.agent,
     codexModel: typeof raw.codexModel === 'string' && raw.codexModel.trim() ? raw.codexModel.trim() : undefined,
+    antigravityModel: typeof raw.antigravityModel === 'string' && raw.antigravityModel.trim() ? raw.antigravityModel.trim() : undefined,
     unfollowAfter: typeof raw.unfollowAfter === 'number' && raw.unfollowAfter >= 0 ? Math.floor(raw.unfollowAfter) : DEFAULT_CONFIG.unfollowAfter,
     cleanupHours: hours(raw.cleanupHours) ?? DEFAULT_CONFIG.cleanupHours,
     personalWorkspaces: raw.personalWorkspaces !== false,
