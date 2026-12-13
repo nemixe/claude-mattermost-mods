@@ -1612,7 +1612,7 @@ describe('a live meeting joined from a thread', () => {
     expect(await handleCall(hub, rkey, 'leave_meeting', {})).toContain('left meeting abc-defg-hij')
     await until('the summary request reaches the meeting session', () => mb.got.length === 3)
     expect(mb.got[2]!.meta).toMatchObject({ kind: 'meeting_ended' })
-    expect(mb.got[2]!.content).toContain('post one summary of the whole meeting in this thread')
+    expect(mb.got[2]!.content).toContain('post one summary of the whole meeting in that thread with reply (it posts there')
     expect(getMeeting(hub, 'abc-defg-hij')!.status).toBe('ended')
     await expect(handleCall(hub, rkey, 'leave_meeting', {})).rejects.toThrow('in no live meeting')
   }, T)
