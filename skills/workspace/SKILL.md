@@ -111,7 +111,7 @@ Arguments passed: `$ARGUMENTS`
   lists them, e.g. `opencode-go/kimi-k3`); unset means OpenCode's default. OpenCode routers
   run no commands and make no edits; the rest follow `workerPermissionMode`, asking in the
   thread (🔐) for commands (and for edits under `default`). A message that arrives while an
-  OpenCode session works goes in when its current step ends (OpenCode can't be steered). `--model` always sets the model of the
+  OpenCode session works steers it, as with Claude Code: it goes in when the session's current step ends. `--model` always sets the model of the
   agent the workspace runs after the change, and is refused for Claude Code (its models are
   `routerModel`/`workerModel`). Codex, Antigravity and OpenCode sessions don't show in
   `mmhub usage`, and their background work isn't tracked.

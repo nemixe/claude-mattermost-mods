@@ -929,9 +929,16 @@ mmhub ws agent <workspace> opencode --model opencode-go/kimi-k3  # its model (`o
   [Agent Client Protocol](https://agentclientprotocol.com) server (it starts a private
   `opencode serve` of its own, not OpenCode's background service), and is the session's
   connection to the hub:
-  - A message starts a turn (`session/prompt`). OpenCode takes no other prompt while one
-    runs, so one that arrives during a turn goes in when it ends (several become one), and
-    the turn goes on with it: to the hub that is one turn, as if the message had steered it.
+  - A message starts a turn (`session/prompt`). One that arrives during a turn steers it,
+    as in OpenCode's own app: the turn takes it in at its next step (after the command or
+    model call it is on). ACP takes no second prompt, and `opencode acp`'s private server
+    has a password of its own, so for that the driver starts an `opencode serve` of its own
+    (with none of OpenCode's config, so no MCP servers) and puts the message in the
+    session's inbox through OpenCode's server API (`delivery: "steer"`); the turn's own
+    server runs it. That server goes when the session is idle. A message that came after
+    the turn's last step is taken back out of the inbox, and the turn goes on with it. To
+    the hub it is all one turn, as with Claude Code. An OpenCode without that API takes
+    such a message when the turn ends, the same way.
   - The end of a turn is reported like Claude Code's Stop hook (so a session that wrote its
     answer without calling `reply` is sent back once), a failed one like an API error (what
     came in during it is sent again with the retry).

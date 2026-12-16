@@ -1,7 +1,8 @@
 // OpenCode sessions: the launch spec the hub writes (opencode.ts), the driver's pure
-// helpers, and the driver itself run as its own process against a fake `opencode acp` and
-// a fake hub socket: a message becomes a prompt, a message while one runs goes in when it
-// ends, as one turn to the hub (OpenCode takes no second prompt), its end is a Stop hook (sent back once
+// helpers, and the driver itself run as its own process against a fake `opencode acp` (and
+// `opencode serve`) and a fake hub socket: a message becomes a prompt, a message while one
+// runs steers it through OpenCode's server API (what the turn didn't take goes in when it
+// ends), as one turn to the hub, its end is a Stop hook (sent back once
 // when it posted nothing), a failure a StopFailure, a permission request a 🔐 prompt whose
 // answer goes back, the hub's own tools need none, and a command that runs another agent
 // goes to the hub's check first.
@@ -16,7 +17,8 @@ import { paths } from '../src/shared/paths'
 import { classifyFailure } from '../src/hub/lifecycle'
 import { opencodeEffort, opencodePermissions, opencodeReadsAgentsMd, ROUTER_PERMISSIONS, writeOpencodeSpec, type OpencodeSpec } from '../src/hub/opencode'
 import type { Workspace } from '../src/hub/workspaces'
-import { acpEnv, commandOf, isHubTool, modelValue, promptFor, sessionParams, toolsInCode } from '../src/opencode/driver'
+import { channelText } from '../src/codex/driver'
+import { acpEnv, commandOf, isHubTool, modelValue, promptFor, serverAddress, sessionParams, steerEnv, toolsInCode } from '../src/opencode/driver'
 
 const dirs: string[] = []
 afterAll(() => {
@@ -145,14 +147,68 @@ describe("the driver's helpers", () => {
   test("opencode acp's env carries the session's config", () => {
     expect(acpEnv({ key: 'w-1', config: { permission: { shell: 'ask' } } }, { PATH: '/bin' })).toEqual({ PATH: '/bin', MMHUB_SESSION_KEY: 'w-1', OPENCODE_CONFIG_CONTENT: '{"permission":{"shell":"ask"}}' })
   })
+
+  test("the steering server's env: its password, none of OpenCode's config, the same data folder", () => {
+    const env = { PATH: '/bin', HOME: '/h', XDG_DATA_HOME: '/d', OPENCODE_CONFIG: '/c.json', OPENCODE_CONFIG_DIR: '/c', OPENCODE_CONFIG_CONTENT: '{"mcp":{}}', GONE: undefined }
+    expect(steerEnv('pw', '/s/cfg', env)).toEqual({
+      PATH: '/bin', HOME: '/h', XDG_DATA_HOME: '/d',
+      OPENCODE_PASSWORD: 'pw', XDG_CONFIG_HOME: '/s/cfg', OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_CONFIG_CONTENT: '{}',
+    })
+  })
+
+  test('where opencode serve listens: its first line', () => {
+    expect(serverAddress('{"url":"http://127.0.0.1:60912"}')).toBe('http://127.0.0.1:60912')
+    expect(serverAddress('{"url":"http://127.0.0.1:60912/"}')).toBe('http://127.0.0.1:60912')
+    expect(serverAddress('{"url":"/tmp/x.sock"}')).toBeUndefined()
+    expect(serverAddress('listening')).toBeUndefined()
+  })
 })
 
 // ---------------------------------------------------------------- the driver, run
 
-/** A fake `opencode acp`: logs what it gets (FAKE_LOG) and plays a prompt by its text. */
+/**
+ * A fake `opencode acp`: logs what it gets (FAKE_LOG) and plays a prompt by its text. As
+ * `opencode serve --stdio`, OpenCode's server API for steering: a prompt goes in the session's
+ * inbox (FAKE_INBOX, a file both share), which a STEP turn takes in; FAKE_NOSERVE: it exits at
+ * once; FAKE_NOAPI: it has no such route.
+ */
 const FAKE_OPENCODE = `#!/usr/bin/env bun
-import { appendFileSync } from 'fs'
-const LOG = process.env.FAKE_LOG
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'fs'
+const LOG = process.env.FAKE_LOG, INBOX = process.env.FAKE_INBOX
+const inbox = () => existsSync(INBOX) ? JSON.parse(readFileSync(INBOX, 'utf8')) : []
+const setInbox = items => writeFileSync(INBOX, JSON.stringify(items))
+if (process.argv[2] === 'serve') {
+  const e = process.env
+  appendFileSync(LOG, JSON.stringify({ serve: process.argv.slice(2), cwd: process.cwd(), configHome: e.XDG_CONFIG_HOME, noProject: e.OPENCODE_DISABLE_PROJECT_CONFIG, config: e.OPENCODE_CONFIG_CONTENT, password: !!e.OPENCODE_PASSWORD }) + '\\n')
+  if (e.FAKE_NOSERVE) process.exit(3)
+  const auth = 'Basic ' + btoa('opencode:' + e.OPENCODE_PASSWORD)
+  let n = 0
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+    if (req.headers.get('authorization') !== auth) return new Response('unauthorized', { status: 401 })
+    if (e.FAKE_NOAPI) return Response.json({ message: 'Not Found' }, { status: 404 })
+    const [, api, sess, sid, what, item] = new URL(req.url).pathname.split('/')
+    if (api !== 'api' || sess !== 'session' || sid !== 'ses_1') return Response.json({ _tag: 'SessionNotFoundError', message: 'Session not found: ' + sid }, { status: 404 })
+    if (req.method === 'POST' && what === 'prompt') {
+      const body = await req.json()
+      appendFileSync(LOG, JSON.stringify({ steer: sid, body }) + '\\n')
+      const it = { id: 'msg_' + ++n, sessionID: sid, type: 'user', payload: { text: body.text }, delivery: body.delivery }
+      setInbox([...inbox(), it])
+      return Response.json({ data: it })
+    }
+    if (req.method === 'GET' && what === 'inbox' && !item) return Response.json({ data: inbox() })
+    if (req.method === 'DELETE' && what === 'inbox' && item) {
+      appendFileSync(LOG, JSON.stringify({ takeBack: item }) + '\\n')
+      setInbox(inbox().filter(i => i.id !== item))
+      return new Response(null, { status: 204 })
+    }
+    return Response.json({ _tag: 'RouteNotFound' }, { status: 404 })
+  } })
+  process.on('SIGTERM', () => { appendFileSync(LOG, JSON.stringify({ serveExit: 'SIGTERM' }) + '\\n'); process.exit(0) })
+  process.stdout.write(JSON.stringify({ url: 'http://127.0.0.1:' + server.port }) + '\\n')
+  for await (const _ of Bun.stdin.stream()) {}
+  appendFileSync(LOG, JSON.stringify({ serveExit: 'stdin' }) + '\\n')
+  process.exit(0)
+}
 appendFileSync(LOG, JSON.stringify({ launch: process.argv.slice(2), key: process.env.MMHUB_SESSION_KEY, config: process.env.OPENCODE_CONFIG_CONTENT }) + '\\n')
 const out = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n')
 const opts = [
@@ -199,6 +255,19 @@ for await (const c of Bun.stdin.stream()) {
         if (text.includes('SLOWFAIL')) { running = m.id; setTimeout(() => { running = undefined; out({ id: m.id, error: { code: -32603, message: 'Internal error', data: 'overloaded' } }) }, 700) }
         else if (text.includes('FAIL')) out({ id: m.id, error: { code: -32603, message: 'Internal error: Upstream request failed: Model is unavailable.', data: { service: 'session', errorName: 'provider.invalid-request' } } })
         else if (text.includes('SLOW')) { running = m.id; setTimeout(() => running === m.id && end('slow done'), 700) }
+        else if (text.includes('STEP')) {
+          // A turn that, at each step, takes in what steered it (OpenCode's inbox), and ends with it.
+          running = m.id
+          const t0 = Date.now()
+          const step = () => {
+            if (running !== m.id) return
+            const items = inbox()
+            if (items.length) { setInbox([]); return end('took: ' + items.map(i => i.payload.text).join(' | ')) }
+            if (Date.now() - t0 > 8000) return end('nothing came')
+            setTimeout(step, 30)
+          }
+          step()
+        }
         else if (text.includes('ASK')) ask(s, { toolCallId: 't1', ...sh('rm -rf /tmp/x') }, o => end('asked: ' + o))
         else if (text.includes('AGENT')) ask(s, { toolCallId: 't2', ...sh('hermes chat -q "do it"') }, o => end('agent: ' + o))
         else if (text.includes('TOOL')) ask(s, { toolCallId: 't3', name: 'execute', title: 'execute', kind: 'other', status: 'pending', rawInput: { code: 'const r = await tools.mmhub.reply({ text: "x" }); return r;' } }, o => end('tool: ' + o))
@@ -265,6 +334,7 @@ function rig(extra: Partial<OpencodeSpec> = {}, env: Record<string, string> = {}
   writeFileSync(opencodeBin, FAKE_OPENCODE)
   chmodSync(opencodeBin, 0o755)
   const log = join(dir, 'log.jsonl')
+  const inboxFile = join(dir, 'inbox.json')
   const spec: OpencodeSpec = {
     key: 'w-1', role: 'worker', opencodeBin, cwd: dir, mode: 'build', asks: 'ask',
     config: { permission: { question: 'deny', shell: 'ask', edit: 'allow' } },
@@ -279,7 +349,7 @@ function rig(extra: Partial<OpencodeSpec> = {}, env: Record<string, string> = {}
   const hub = fakeHub(join(state, 'hub.sock'), hubOpts)
   const lines: string[] = []
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, '..', 'src', 'opencode', 'driver.ts'), specFile], {
-    env: { ...process.env, MMHUB_STATE_DIR: state, MMHUB_SPAWN: 'sp1', FAKE_LOG: log, ...env },
+    env: { ...process.env, MMHUB_STATE_DIR: state, MMHUB_SPAWN: 'sp1', FAKE_LOG: log, FAKE_INBOX: inboxFile, ...env },
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   })
   void (async () => {
@@ -290,10 +360,13 @@ function rig(extra: Partial<OpencodeSpec> = {}, env: Record<string, string> = {}
   const calls = (method: string) => sent().filter(m => m.method === method)
   const state_ = () => (existsSync(spec.stateFile) ? readFileSync(spec.stateFile, 'utf8').trim() : '')
   const launches = () => sent().filter(m => m.launch)
-  return { hub, hubOpts, proc, spec, dir, lines, calls, launches, state: state_, stop: () => { proc.kill(); hub.close() } }
+  const inbox = () => (existsSync(inboxFile) ? JSON.parse(readFileSync(inboxFile, 'utf8')) : [])
+  return { hub, hubOpts, proc, spec, dir, sess, lines, sent, calls, launches, inbox, state: state_, stop: () => { proc.kill(); hub.close() } }
 }
 
 const deliver = (r: ReturnType<typeof rig>, content: string) => r.hub.send({ t: 'inbound', content, meta: { chat_id: 'C1', thread_id: 'T1', message_id: 'M1' } })
+/** A delivered message as the session gets it. */
+const asGot = (content: string) => channelText(content, { chat_id: 'C1', thread_id: 'T1', message_id: 'M1' })
 
 describe('the driver, run against a fake opencode and hub', () => {
   test("opens a session with the spec (its tools, folders, permission config, model, mode), says SessionStart, then hello", async () => {
@@ -357,7 +430,39 @@ describe('the driver, run against a fake opencode and hub', () => {
     }
   })
 
-  test('messages while a turn runs go in when it ends (OpenCode takes no second prompt); to the hub it is one turn, one Stop, as if steered', async () => {
+  test("a message during a turn steers it through OpenCode's server API: the turn takes it at its next step; one turn, one Stop", async () => {
+    const r = rig()
+    try {
+      await until('hello', () => r.hub.connected())
+      deliver(r, 'STEP work')
+      await until('busy', () => r.state() === 'busy')
+      deliver(r, 'and one more thing')
+      await until('Stop', () => r.hub.stops().length === 1)
+      // One prompt: the message went into the running turn, not a turn of its own.
+      expect(r.calls('session/prompt').length).toBe(1)
+      expect(r.hub.stops().map(h => [h.stop_hook_active, h.text])).toEqual([[false, `took: ${asGot('and one more thing')}`]])
+      expect(r.sent().filter(m => m.steer).map(m => [m.steer, m.body])).toEqual([['ses_1', { text: asGot('and one more thing'), delivery: 'steer', resume: false }]])
+      // Its own server, with a password and none of OpenCode's config (no MCP servers), in the session's folder.
+      const serve = r.sent().find(m => m.serve)
+      expect(serve).toEqual({ serve: ['serve', '--stdio', '--port', '0'], cwd: r.dir, configHome: join(r.sess, 'opencode-steer-config'), noProject: '1', config: '{}', password: true })
+      expect(r.lines.join('\n')).toContain('(into the running turn, at its next step)')
+      // Idle: the server goes, and nothing was taken back.
+      await until('idle', () => r.state() === 'idle')
+      await until('server gone', () => r.sent().some(m => m.serveExit))
+      expect(r.sent().some(m => m.takeBack)).toBe(false)
+      // The next turn's first steer starts one again.
+      deliver(r, 'STEP again')
+      await until('busy', () => r.state() === 'busy')
+      deliver(r, 'last thing')
+      await until('second Stop', () => r.hub.stops().length === 2)
+      expect(r.hub.stops()[1]!.text).toBe(`took: ${asGot('last thing')}`.slice(0, 200))
+      expect(r.sent().filter(m => m.serve).length).toBe(2)
+    } finally {
+      r.stop()
+    }
+  })
+
+  test("what the turn didn't take (it came after its last step) is taken back, and the turn goes on with it: one Stop", async () => {
     const r = rig()
     try {
       await until('hello', () => r.hub.connected())
@@ -366,10 +471,12 @@ describe('the driver, run against a fake opencode and hub', () => {
       deliver(r, 'and one more thing')
       deliver(r, 'and another')
       await until('Stop', () => r.hub.stops().length === 1)
+      expect(r.sent().filter(m => m.steer).length).toBe(2)
+      expect(r.sent().filter(m => m.takeBack).length).toBe(2)
+      expect(r.inbox()).toEqual([])
       const prompts = r.calls('session/prompt')
       expect(prompts.length).toBe(2)
-      expect(prompts[1].params.prompt[0].text).toContain('and one more thing')
-      expect(prompts[1].params.prompt[0].text).toContain('and another')
+      expect(prompts[1].params.prompt[0].text).toBe(`${asGot('and one more thing')}\n\n${asGot('and another')}`)
       expect(r.hub.stops().map(h => [h.stop_hook_active, h.text])).toEqual([[false, 'done']])
       expect(r.hub.hooks().some(h => h.event === 'StopFailure')).toBe(false)
       await until('idle', () => r.state() === 'idle')
@@ -380,7 +487,7 @@ describe('the driver, run against a fake opencode and hub', () => {
     }
   })
 
-  test('a turn that fails drops what came in during it: the hub sends that again with its retry', async () => {
+  test('a turn that fails takes back what steered it and drops it: the hub sends that again with its retry', async () => {
     const r = rig()
     try {
       await until('hello', () => r.hub.connected())
@@ -390,6 +497,8 @@ describe('the driver, run against a fake opencode and hub', () => {
       await until('StopFailure', () => r.hub.hooks().some(h => h.event === 'StopFailure'))
       await until('idle', () => r.state() === 'idle')
       await Bun.sleep(300)
+      expect(r.sent().filter(m => m.takeBack).length).toBe(1)
+      expect(r.inbox()).toEqual([])
       expect(r.calls('session/prompt').length).toBe(1)
       expect(r.hub.stops().length).toBe(0)
       expect(r.hub.hooks().find(h => h.event === 'StopFailure')!.error).toBe('Internal error — overloaded')
@@ -397,6 +506,30 @@ describe('the driver, run against a fake opencode and hub', () => {
       r.stop()
     }
   })
+
+  for (const [what, env] of [["its server doesn't start", { FAKE_NOSERVE: '1' }], ['its server has no session prompt API', { FAKE_NOAPI: '1' }]] as const) {
+    test(`an OpenCode that can't be steered (${what}): what comes in during a turn goes in when it ends; it stops trying`, async () => {
+      const r = rig({}, env)
+      try {
+        await until('hello', () => r.hub.connected())
+        deliver(r, 'SLOW work')
+        await until('busy', () => r.state() === 'busy')
+        deliver(r, 'and one more thing')
+        await until('the steer failed', () => r.lines.join('\n').includes("can't steer this session"))
+        deliver(r, 'and another')
+        await until('Stop', () => r.hub.stops().length === 1)
+        const prompts = r.calls('session/prompt')
+        expect(prompts.length).toBe(2)
+        expect(prompts[1].params.prompt[0].text).toBe(`${asGot('and one more thing')}\n\n${asGot('and another')}`)
+        expect(r.hub.stops().map(h => h.text)).toEqual(['done'])
+        // It tried once: a server once, no steer the server took.
+        expect(r.sent().filter(m => m.serve).length).toBe(1)
+        expect(r.sent().some(m => m.steer)).toBe(false)
+      } finally {
+        r.stop()
+      }
+    })
+  }
 
   test('Ctrl-C in the pane cancels the running turn', async () => {
     const r = rig()
