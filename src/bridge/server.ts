@@ -10,6 +10,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { readFileSync } from 'fs'
 import net from 'net'
 import { z } from 'zod'
 import { encode, LineDecoder, PROTO, type ClientMsg, type HubMsg, type Role } from '../shared/ipc'
@@ -32,6 +33,22 @@ const TOOLS_ONLY = process.env.MMHUB_TOOLS_ONLY === '1'
 const ASKS = !TOOLS_ONLY && (ROLE === 'worker' || SOLO)
 const SOCK = paths().sock
 
+/**
+ * The server's instructions: the hub's rules, or an OpenCode session's whole prompt
+ * (MMHUB_INSTRUCTIONS_FILE, src/hub/opencode.ts): OpenCode adds what its MCP servers
+ * say to its own prompt, and over ACP that is the session's only way to get one.
+ */
+function serverInstructions(): string {
+  const file = process.env.MMHUB_INSTRUCTIONS_FILE
+  if (file) {
+    try {
+      const text = readFileSync(file, 'utf8').trim()
+      if (text) return text
+    } catch {}
+  }
+  return instructionsFor(ROLE, REPORTS, DIRECT, SOLO)
+}
+
 function log(msg: string): void {
   process.stderr.write(`mmhub bridge ${KEY}: ${msg}\n`)
 }
@@ -48,7 +65,7 @@ const mcp = new Server(
         },
       }),
     },
-    instructions: instructionsFor(ROLE, REPORTS, DIRECT, SOLO),
+    instructions: serverInstructions(),
   },
 )
 

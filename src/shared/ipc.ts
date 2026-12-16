@@ -9,13 +9,14 @@ export const PROTO = 1
 export type Role = 'router' | 'worker'
 
 /**
- * The CLI a session runs: Claude Code (default), OpenAI's Codex (src/codex/driver.ts) or
- * Google's Antigravity CLI, agy (src/antigravity/driver.ts).
+ * The CLI a session runs: Claude Code (default), OpenAI's Codex (src/codex/driver.ts),
+ * Google's Antigravity CLI, agy (src/antigravity/driver.ts), or OpenCode
+ * (src/opencode/driver.ts).
  */
-export const AGENTS = ['claude', 'codex', 'antigravity'] as const
+export const AGENTS = ['claude', 'codex', 'antigravity', 'opencode'] as const
 export type Agent = (typeof AGENTS)[number]
 /** Each agent as people name it. */
-export const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' }
+export const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode' }
 export const isAgent = (s: unknown): s is Agent => typeof s === 'string' && (AGENTS as readonly string[]).includes(s)
 
 /** How hard a worker's model thinks about a task (Claude Code's effort levels), lowest first. */

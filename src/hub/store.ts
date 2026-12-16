@@ -255,7 +255,7 @@ function toSession(r: Raw): SessionRow {
     createdAt: Number(r.created_at), lastActiveAt: Number(r.last_active_at), busySince: n(r.busy_since),
     closedAt: n(r.closed_at), closeReason: s(r.close_reason) as CloseReason | undefined, turns: Number(r.turns),
     ...(r.solo ? { solo: true } : {}),
-    ...(r.agent === 'codex' || r.agent === 'antigravity' ? { agent: r.agent } : {}),
+    ...(r.agent === 'codex' || r.agent === 'antigravity' || r.agent === 'opencode' ? { agent: r.agent } : {}),
   }
 }
 function toLink(r: Raw): LinkRow {

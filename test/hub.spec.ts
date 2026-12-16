@@ -28,6 +28,7 @@ import { tmuxName, transcriptPath } from '../src/hub/spawn'
 import type { Tmux } from '../src/hub/tmux'
 import { bindChannel, createWorkspace, effective, loadBindings, loadWorkspace, setWorkspaceAgent, setWorkspaceProviders, setWorkspaceThreadMode, setWorkspaceTrigger, type Workspace } from '../src/hub/workspaces'
 import { saveProviders, secretFile, writeSecret } from '../src/hub/providers'
+import { opencodeReadsAgentsMd } from '../src/hub/opencode'
 import { Store } from '../src/hub/store'
 import { Database } from 'bun:sqlite'
 
@@ -75,7 +76,7 @@ class FakeTmux {
 
 type Post = { id: string; root_id?: string; channel_id?: string; message: string }
 
-function setup(config: Record<string, unknown> = {}, before?: (stateDir: string) => void, deps: { claudeBin?: string; codexBin?: string; agyBin?: string } = {}) {
+function setup(config: Record<string, unknown> = {}, before?: (stateDir: string) => void, deps: { claudeBin?: string; codexBin?: string; agyBin?: string; opencodeBin?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'mmhub-hub-'))
   const p = paths(join(dir, 'state'))
   mkdirSync(p.sessions, { recursive: true })
@@ -459,6 +460,112 @@ describe('Antigravity sessions', () => {
     await until('the notice', () => posts.some(x => x.message.includes("Couldn't start")))
     expect(posts.find(x => x.message.includes("Couldn't start"))!.message).toContain("Antigravity: agy couldn't start a session: Authentication required")
     expect(hub.providerHealth('default')).toBeUndefined()
+  }, T)
+})
+
+describe('OpenCode sessions', () => {
+  const specOf = (tmux: FakeTmux, i: number) => {
+    const argv = tmux.launches[i]!.argv
+    expect(argv.slice(0, 2)).toEqual([process.execPath, join(import.meta.dir, '..', 'src', 'opencode', 'driver.ts')])
+    return JSON.parse(readFileSync(argv[2]!, 'utf8'))
+  }
+  const mmhubOf = (spec: { mcpServers: { name: string; env?: { name: string; value: string }[] }[] }) => {
+    const s = spec.mcpServers.find(x => x.name === 'mmhub')!
+    return { ...s, env: Object.fromEntries(s.env!.map(e => [e.name, e.value])) }
+  }
+
+  test('on OpenCode, a worker runs the OpenCode driver; its prompt reaches OpenCode as the mmhub server\'s instructions; turn end and resume go through it', async () => {
+    const { hub, tmux, w, p } = setup({ agent: 'opencode' }, undefined, { opencodeBin: '/usr/local/bin/opencode' })
+    const rkey = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: w, label: 'thread two' })
+    const res = JSON.parse(await handleCall(hub, rkey, 'delegate', { new_worker: { title: 'Fixer', summary: 'fixes things' }, task: 'fix the login bug', effort: 'max' }))
+    const key = res.worker_id as string
+    expect(hub.store.session(key)).toMatchObject({ agent: 'opencode', model: 'opencode' })
+    const spec = specOf(tmux, 0)
+    const row = hub.store.session(key)!
+    expect(spec).toMatchObject({
+      key, role: 'worker', opencodeBin: '/usr/local/bin/opencode', cwd: row.cwd, mode: 'build', asks: 'ask',
+      config: { permission: { question: 'deny', shell: 'ask', edit: 'allow' } },
+      additionalDirectories: [join(w.dir, 'knowledge'), join(w.dir, 'inbox')],
+      effortFile: join(p.sessions, key, 'effort'), stateFile: join(p.sessions, key, 'opencode-state'), errorFile: join(p.sessions, key, 'opencode-error'),
+    })
+    expect(spec.resumeSession).toBeUndefined()
+    const mmhub = mmhubOf(spec)
+    expect(mmhub.env).toMatchObject({ MMHUB_SESSION_KEY: key, MMHUB_ROLE: 'worker', MMHUB_TOOLS_ONLY: '1', MMHUB_INSTRUCTIONS_FILE: join(p.sessions, key, 'prompt.md') })
+    const prompt = readFileSync(mmhub.env.MMHUB_INSTRUCTIONS_FILE!, 'utf8')
+    expect(prompt).toContain('worker "Fixer"')
+    expect(prompt).toContain('## How the hub reaches you')
+    // A worker inside the home folder reads the workspace's AGENTS.md itself (OpenCode looks up to it); elsewhere it comes with its instructions.
+    expect(prompt.includes('## Workspace instructions (its CLAUDE.md)')).toBe(!opencodeReadsAgentsMd(w.dir, row.cwd))
+
+    const b = await connect(hub, tmux, key, 1)
+    await until('the task', () => b.got.length === 1)
+    expect(hub.effortOf(key)).toBe('max')
+    expect(hub.hookContext(rkey)).toContain('Workers run a full OpenCode')
+
+    await hub.enqueue(() => hub.applyHook({ t: 'hook', key, event: 'SessionStart', session_id: 'ses_1' }))
+    await hook(hub, key, 'Stop')
+    expect(hub.store.task(res.task_id)!.state).toBe('ended')
+    expect(hub.store.session(key)).toMatchObject({ status: 'idle', turns: 1, sessionId: 'ses_1' })
+
+    const r = await hub.enqueue(() => hub.restart(key))
+    expect(r.state).toBe('restarted')
+    await connect(hub, tmux, key, 2)
+    expect(specOf(tmux, 1).resumeSession).toBe('ses_1')
+    expect(hub.providerOf(key)).toBe('opencode')
+    expect(await hub.enqueue(() => hub.rebalanceProviders())).toBe(0)
+  }, T)
+
+  test('a router runs no commands and makes no edits, at low effort, with its model; the workspace folder\'s AGENTS.md brings CLAUDE.md', async () => {
+    const { hub, tmux, w } = setup({ agent: 'codex' }, undefined, { codexBin: '/usr/local/bin/codex', opencodeBin: '/usr/local/bin/opencode' })
+    const ws = setWorkspaceAgent(hub.cfg, w.name, 'opencode', 'opencode-go/kimi-k3')
+    expect(effective(hub.cfg, ws)).toMatchObject({ agent: 'opencode', opencodeModel: 'opencode-go/kimi-k3' })
+    expect(ws.codexModel).toBeUndefined()
+    hub.reloadConfig()
+    const router = hub.createRouter({ threadId: 'T2', channelId: 'C1', workspace: hub.ws(w.name)!, label: 'routed' })
+    expect(hub.store.session(router)).toMatchObject({ agent: 'opencode', model: 'opencode-go/kimi-k3' })
+    await hub.enqueue(() => hub.deliver(router, 'hi', { chat_id: 'C1', thread_id: 'T2', message_id: 'M0' }))
+    const spec = specOf(tmux, 0)
+    expect(spec).toMatchObject({
+      key: router, role: 'router', model: 'opencode-go/kimi-k3', cwd: w.dir, mode: 'build', asks: 'deny', defaultEffort: 'low',
+      config: { permission: { question: 'deny', shell: 'deny', edit: 'deny' } },
+    })
+    const prompt = readFileSync(mmhubOf(spec).env.MMHUB_INSTRUCTIONS_FILE!, 'utf8')
+    expect(prompt).toContain('# Role: thread router')
+    expect(prompt).not.toContain('## Workspace instructions')
+    const b = await connect(hub, tmux, router, 1)
+    await until('the message', () => b.got.length === 1)
+  }, T)
+
+  test("without an opencode CLI, an OpenCode worker can't start and its thread is told how to fix it", async () => {
+    const { hub, tmux, w, posts } = setup({ agent: 'opencode' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    expect(await hub.enqueue(() => hub.ensureStarted(key))).toBe('failed')
+    expect(tmux.launches.length).toBe(0)
+    expect(posts.at(-1)!.message).toContain('no `opencode` CLI')
+  }, T)
+
+  test('a driver that could not start leaves why; a sign-in error says how to sign in again', async () => {
+    const { hub, tmux, w, posts, p } = setup({ agent: 'opencode' }, undefined, { opencodeBin: '/usr/local/bin/opencode' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    await hub.enqueue(() => hub.ensureStarted(key))
+    writeFileSync(join(p.sessions, key, 'opencode-error'), "opencode couldn't start a session: provider authentication required\n")
+    tmux.alive.delete(tmuxName(key)) // the driver exited
+    await until('the notice', () => posts.some(x => x.message.includes("Couldn't start")))
+    expect(posts.find(x => x.message.includes("Couldn't start"))!.message).toContain("OpenCode: opencode couldn't start a session: provider authentication required")
+    expect(hub.providerHealth('default')).toBeUndefined()
+  }, T)
+
+  test('a turn that fails for a sign-in names opencode auth login', async () => {
+    const { hub, tmux, w, posts } = setup({ agent: 'opencode' }, undefined, { opencodeBin: '/usr/local/bin/opencode' })
+    const key = hub.createWorker({ workspace: w, title: 'Fixer', summary: '' })
+    hub.store.insertTask({ workerKey: key, threadId: 'T1', channelId: 'C1', text: 'fix it', state: 'queued', createdAt: Date.now() })
+    await hub.enqueue(() => hub.ensureStarted(key))
+    await connect(hub, tmux, key, 1)
+    await hook(hub, key, 'StopFailure', { error: 'Authentication required — provider authentication required' })
+    await until('the notice', () => posts.some(x => x.message.includes('stopped with an error')))
+    expect(posts.find(x => x.message.includes('stopped with an error'))!.message).toContain('OpenCode needs signing in again on the hub\'s machine (`opencode auth login`)')
   }, T)
 })
 

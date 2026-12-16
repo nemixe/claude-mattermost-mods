@@ -19,6 +19,7 @@ import { BackgroundTasks, type BackgroundTask } from './background'
 import type { HubConfig } from './config'
 import { codexBusy, codexDriverArgv, codexFiles, writeCodexSpec } from './codex'
 import { antigravityDriverArgv, antigravityFiles, writeAntigravitySpec } from './antigravity'
+import { opencodeDriverArgv, opencodeFiles, writeOpencodeSpec } from './opencode'
 import { DecideApi } from './decideapi'
 import { meetingNote, meetingRoutes, meetingSessionNote, sweepMeetings } from './meetings'
 import { loadConfig } from './config'
@@ -123,6 +124,8 @@ export type HubDeps = {
   codexBin?: string
   /** The agy CLI, when there is one (Antigravity sessions can't start without it). */
   agyBin?: string
+  /** The opencode CLI, when there is one (OpenCode sessions can't start without it). */
+  opencodeBin?: string
   bunBin: string
   version: string
   cliPath: string
@@ -665,14 +668,15 @@ export class Hub {
 
   /**
    * What a session runs, and on which model: every session of a workspace runs its agent
-   * (effective().agent). On Codex they all use codexModel, on Antigravity antigravityModel;
-   * on Claude Code a router uses routerModel, the rest (workers, solo thread and meeting
-   * sessions) workerModel.
+   * (effective().agent). On Codex they all use codexModel, on Antigravity antigravityModel,
+   * on OpenCode opencodeModel; on Claude Code a router uses routerModel, the rest (workers,
+   * solo thread and meeting sessions) workerModel.
    */
-  runsOn(w: Workspace, role: Role, solo: boolean): { model: string; agent?: 'codex' | 'antigravity' } {
+  runsOn(w: Workspace, role: Role, solo: boolean): { model: string; agent?: 'codex' | 'antigravity' | 'opencode' } {
     const eff = effective(this.cfg, w)
     if (eff.agent === 'codex') return { model: eff.codexModel ?? 'codex', agent: 'codex' }
     if (eff.agent === 'antigravity') return { model: eff.antigravityModel ?? 'antigravity', agent: 'antigravity' }
+    if (eff.agent === 'opencode') return { model: eff.opencodeModel ?? 'opencode', agent: 'opencode' }
     return { model: role === 'router' && !solo ? eff.routerModel : eff.workerModel }
   }
 
@@ -775,6 +779,7 @@ export class Hub {
     }
     if (row.agent === 'codex') return this.startCodexSession(key, row, w, forceFresh)
     if (row.agent === 'antigravity') return this.startAntigravitySession(key, row, w, forceFresh)
+    if (row.agent === 'opencode') return this.startOpencodeSession(key, row, w, forceFresh)
     const l = this.liveOf(key)
 
     // The workspace's active provider: the first usable one in its chain that isn't resting.
@@ -944,6 +949,53 @@ export class Hub {
     })
   }
 
+  /**
+   * An OpenCode session: its pane runs the OpenCode driver (src/opencode/driver.ts), which
+   * runs `opencode acp` and is the session's connection to the hub. OpenCode runs on its own
+   * sign-ins (`opencode auth login`), not on the workspace's Claude providers. Call on the chain.
+   */
+  private async startOpencodeSession(key: string, row: SessionRow, w: Workspace, forceFresh: boolean): Promise<boolean> {
+    const opencodeBin = this.cfg.opencodeBin ?? this.deps.opencodeBin
+    if (!opencodeBin) {
+      log('lifecycle', `${key}: no opencode CLI (PATH, or opencodeBin in config.json)`)
+      this.patch(key, { status: 'failed', closeReason: 'failed', closedAt: Date.now() })
+      const msg = `⚠️ **${this.label(key)}** can't start: it runs OpenCode and the hub found no \`opencode\` CLI. An owner can install it (or set \`opencodeBin\` in the hub's config.json), then \`!wake ${key}\`.`
+      for (const t of this.threadsNeeding(key)) await this.notice(t, msg)
+      return false
+    }
+    const eff = effective(this.cfg, w)
+    const worker = this.store.worker(key)
+    const title = worker?.title ?? key
+    const solo = row.role === 'router' && !!row.solo
+    // A router reads and posts: no commands or edits, whatever else OpenCode asks is denied, at routerArgs' effort (low).
+    const readOnly = row.role === 'router' && !solo
+    // An ACP session to resume once a turn ran: its id came back with SessionStart (applyHook keeps it as sessionId).
+    const plan = !forceFresh && row.turns > 0
+      ? { mode: 'resume' as const, sessionId: row.sessionId }
+      : { mode: 'fresh' as const, sessionId: row.sessionId, lostContext: forceFresh && row.turns > 0 }
+    if (plan.mode === 'fresh' && row.turns > 0) this.store.patchSession(key, { turns: 0 })
+    for (const d of [join(w.dir, 'inbox'), join(w.dir, 'knowledge'), row.cwd]) mkdirSync(d, { recursive: true })
+    const { specFile } = writeOpencodeSpec({
+      paths: this.p, key, role: row.role, workspace: w, cwd: row.cwd, opencodeBin, bunBin: this.deps.bunBin, root: ROOT,
+      prompt: solo ? soloPrompt(w.name, personalityOf(this.cfg, w)?.text, key) : readOnly ? routerPrompt(w.name, personalityOf(this.cfg, w)?.text) : worker?.direct ? directPrompt(w.name, title, key) : workerPrompt(w.name, title, key),
+      permissionMode: eff.workerPermissionMode,
+      reports: this.cfg.workerReports,
+      ...(worker?.direct ? { direct: true } : {}),
+      ...(solo ? { solo: true } : {}),
+      ...(readOnly ? { readOnly: true, defaultEffort: effortArg(this.cfg.routerArgs) ?? 'low' } : {}),
+      ...(eff.opencodeModel ? { model: eff.opencodeModel } : {}),
+      ...(plan.mode === 'resume' ? { resumeSession: row.sessionId } : {}),
+    })
+    const l = this.liveOf(key)
+    l.provider = 'opencode'
+    this.store.set(`provider:${key}`, 'opencode')
+    return this.spawnPane(key, row, {
+      argv: opencodeDriverArgv({ bunBin: this.deps.bunBin, root: ROOT, specFile }), folders: [], plan,
+      env: this.claudeEnv(),
+      what: `${solo ? 'solo router' : row.role}, opencode${eff.opencodeModel ? ` ${eff.opencodeModel}` : ''}, ${w.name}`,
+    })
+  }
+
   /** Start the session's pane (tmux) with `argv`; watchStartup takes it from there. Call on the chain. */
   private async spawnPane(key: string, row: SessionRow, o: { argv: string[]; env: Record<string, string>; folders: string[]; plan: { mode: 'resume' | 'fresh'; lostContext?: boolean }; what: string }): Promise<boolean> {
     const l = this.liveOf(key)
@@ -982,7 +1034,7 @@ export class Hub {
     const l = this.liveOf(key)
     const name = tmuxName(key)
     const since = l.spawnedAt
-    // A driven session's driver (Codex, Antigravity) says hello once its CLI runs, and asks nothing on screen: Claude Code's screens don't apply.
+    // A driven session's driver (Codex, Antigravity, OpenCode) says hello once its CLI runs, and asks nothing on screen: Claude Code's screens don't apply.
     const driven = !!this.store.session(key)?.agent
     const screenProblem = driven ? () => undefined : startupProblem
     // No "resuming…" post: "typing…" shows once the session runs (keepTyping).
@@ -1525,10 +1577,10 @@ export class Hub {
   private driverFiles(key: string): { state: string; error: string } | undefined {
     const agent = this.store.session(key)?.agent
     const f = sessionFiles(this.p, key)
-    return agent === 'codex' ? codexFiles(f) : agent === 'antigravity' ? antigravityFiles(f) : undefined
+    return agent === 'codex' ? codexFiles(f) : agent === 'antigravity' ? antigravityFiles(f) : agent === 'opencode' ? opencodeFiles(f) : undefined
   }
 
-  /** Whether a turn runs: Claude Code's screen says so; a driven session's driver (Codex, Antigravity) writes it down. */
+  /** Whether a turn runs: Claude Code's screen says so; a driven session's driver (Codex, Antigravity, OpenCode) writes it down. */
   private async looksBusy(key: string): Promise<boolean> {
     const f = this.driverFiles(key)
     if (f) return codexBusy(f.state)
@@ -1613,6 +1665,7 @@ export class Hub {
       const why = kind === 'fatal' ? ' Not retrying automatically — this needs a person.'
         : kind === 'auth' && this.store.session(key)?.agent === 'codex' ? ' Not retrying automatically — Codex needs signing in again on the hub\'s machine (`codex login`).'
         : kind === 'auth' && this.store.session(key)?.agent === 'antigravity' ? ' Not retrying automatically — Antigravity needs signing in again on the hub\'s machine (`agy login`).'
+        : kind === 'auth' && this.store.session(key)?.agent === 'opencode' ? ' Not retrying automatically — OpenCode needs signing in again on the hub\'s machine (`opencode auth login`).'
         : kind === 'auth' ? ` Not retrying automatically — provider \`${this.providerOf(key)}\` needs signing in again (check it with \`mmhub provider check ${this.providerOf(key)}\`), or the workspace needs another provider.`
         : attempt > 1 ? ` Gave up after ${attempt} tries.` : ''
       log('lifecycle', `${key}: turn failed (${kind}): ${what}`)

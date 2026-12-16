@@ -6,7 +6,7 @@
  *   <ws>/workspace.json          manifest
  *   <ws>/CLAUDE.md               workspace instructions (loaded by every session: routers run in <ws>,
  *                                workers in <ws>/.worktrees/<id>, so it is a parent-folder CLAUDE.md)
- *   <ws>/AGENTS.md               a link to CLAUDE.md: the name Codex and Antigravity (agy) read
+ *   <ws>/AGENTS.md               a link to CLAUDE.md: the name Codex, Antigravity (agy) and OpenCode read
  *   <ws>/knowledge/              shared notes (routers read, workers read/write)
  *   <ws>/TRIGGER.md              optional: when the bot answers without an @mention (trigger "laya"; laya.ts)
  *   <ws>/.claude/settings.json   workspace permission rules (merged into each session's --settings)
@@ -36,7 +36,7 @@ export type WorkspaceManifest = {
   routerModel?: string
   workerModel?: string
   workerPermissionMode?: string
-  /** The CLI every session here runs ("claude", "codex" or "antigravity"). Unset: config.json `agent`. */
+  /** The CLI every session here runs ("claude", "codex", "antigravity" or "opencode"). Unset: config.json `agent`. */
   agent?: Agent
   /** Its name before `agent`: still read, and dropped when the agent is set. */
   workerAgent?: Agent
@@ -44,6 +44,8 @@ export type WorkspaceManifest = {
   codexModel?: string
   /** The model this workspace's Antigravity sessions use. Unset: config.json `antigravityModel`, else agy's default. */
   antigravityModel?: string
+  /** The model this workspace's OpenCode sessions use (provider/model). Unset: config.json `opencodeModel`, else OpenCode's default. */
+  opencodeModel?: string
   idleMinutes?: Partial<IdleMinutes>
   /** Hours a worker may go without activity before its cleanup job (else config.json's; 0 = never). */
   cleanupHours?: number
@@ -203,7 +205,7 @@ Mattermost). Existing workspaces are not changed.
   thread sessions. Without one they use config.json \`routerPersona\`, else none.
 - Add a \`TRIGGER.md\` to give new workspaces starter rules for when the bot answers
   without an @mention (used when their trigger is "laya").
-- \`AGENTS.md\` is a link to \`CLAUDE.md\` (the name Codex and Antigravity read): each new
+- \`AGENTS.md\` is a link to \`CLAUDE.md\` (the name Codex, Antigravity and OpenCode read): each new
   workspace gets its own link to its own \`CLAUDE.md\`.
 - \`workspace.json\` here holds default settings for new workspaces, e.g.
   \`{"workerModel": "opus", "idleMinutes": {"router": 10, "worker": 60}, "baseRef": "origin/main"}\`.
@@ -226,7 +228,7 @@ function putIfMissing(file: string, text: string): void {
 }
 
 /**
- * AGENTS.md as a link to the folder's CLAUDE.md: the file Codex and Antigravity (agy) read,
+ * AGENTS.md as a link to the folder's CLAUDE.md: the file Codex, Antigravity (agy) and OpenCode read,
  * always the same text. Not when an AGENTS.md (or a link by that name) is there already.
  */
 export function linkAgentsMd(dir: string): void {
@@ -413,14 +415,14 @@ export function setWorkspaceThreadMode(cfg: HubConfig, wsName: string, mode: Thr
 /**
  * Set the CLI a workspace's sessions run; undefined goes back to config.json's. `model`
  * (null: back to config.json's) is the model of `modelOf`'s CLI (default: `agent`'s),
- * Codex's or Antigravity's: Claude Code's are routerModel and workerModel.
+ * Codex's, Antigravity's or OpenCode's: Claude Code's are routerModel and workerModel.
  */
 export function setWorkspaceAgent(cfg: HubConfig, wsName: string, agent: Agent | undefined, model?: string | null, modelOf: Agent | undefined = agent): Workspace {
   const w = manifestOf(cfg, wsName)
   delete w.workerAgent
   if (agent) w.agent = agent
   else delete w.agent
-  const field = modelOf === 'codex' ? 'codexModel' : modelOf === 'antigravity' ? 'antigravityModel' : undefined
+  const field = modelOf === 'codex' ? 'codexModel' : modelOf === 'antigravity' ? 'antigravityModel' : modelOf === 'opencode' ? 'opencodeModel' : undefined
   if (field && model) w[field] = model
   else if (field && model === null) delete w[field]
   saveManifest(w)
@@ -537,6 +539,7 @@ export function effective(cfg: HubConfig, w: Workspace) {
     agent: (isAgent(w.agent) ? w.agent : isAgent(w.workerAgent) ? w.workerAgent : cfg.agent) as Agent,
     codexModel: (typeof w.codexModel === 'string' && w.codexModel.trim()) || cfg.codexModel,
     antigravityModel: (typeof w.antigravityModel === 'string' && w.antigravityModel.trim()) || cfg.antigravityModel,
+    opencodeModel: (typeof w.opencodeModel === 'string' && w.opencodeModel.trim()) || cfg.opencodeModel,
     idleMinutes: { ...cfg.idleMinutes, ...(w.idleMinutes ?? {}) } as IdleMinutes,
     cleanupHours: hours(w.cleanupHours) ?? cfg.cleanupHours,
     trigger: (isTrigger(w.trigger) ? w.trigger : cfg.trigger) as Trigger,

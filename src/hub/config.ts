@@ -103,8 +103,9 @@ export type HubConfig = {
   /**
    * The CLI every session runs — routers, workers, solo thread and meeting sessions:
    * "claude" (Claude Code, default), "codex" (OpenAI's Codex, driven through its
-   * app-server: src/codex/driver.ts) or "antigravity" (Google's Antigravity CLI, agy,
-   * driven through its ACP server: src/antigravity/driver.ts). A session made under
+   * app-server: src/codex/driver.ts), "antigravity" (Google's Antigravity CLI, agy,
+   * driven through its ACP server: src/antigravity/driver.ts) or "opencode" (OpenCode,
+   * driven through its ACP server: src/opencode/driver.ts). A session made under
    * another starts anew on this one. (Read from `workerAgent` too, its name before.)
    */
   agent: Agent
@@ -112,6 +113,8 @@ export type HubConfig = {
   codexModel?: string
   /** The model every Antigravity session uses (as `agy models` names it); unset: agy's own default. */
   antigravityModel?: string
+  /** The model every OpenCode session uses (provider/model, as `opencode models` names it); unset: OpenCode's own default. */
+  opencodeModel?: string
   idleMinutes: IdleMinutes
   maxLiveRouters: number
   maxLiveWorkers: number
@@ -146,6 +149,8 @@ export type HubConfig = {
   codexBin?: string
   /** The agy CLI for Antigravity sessions; unset: `agy` on PATH. */
   antigravityBin?: string
+  /** The opencode CLI for OpenCode sessions; unset: `opencode` on PATH. */
+  opencodeBin?: string
   bunBin?: string
   gitBin?: string
   /** PATH for spawned sessions (recorded from the login shell at configure/install time). */
@@ -238,6 +243,7 @@ export function loadConfig(file: string): HubConfig {
     agent: isAgent(raw.agent) ? raw.agent : isAgent((raw as { workerAgent?: unknown }).workerAgent) ? (raw as { workerAgent: Agent }).workerAgent : DEFAULT_CONFIG.agent,
     codexModel: typeof raw.codexModel === 'string' && raw.codexModel.trim() ? raw.codexModel.trim() : undefined,
     antigravityModel: typeof raw.antigravityModel === 'string' && raw.antigravityModel.trim() ? raw.antigravityModel.trim() : undefined,
+    opencodeModel: typeof raw.opencodeModel === 'string' && raw.opencodeModel.trim() ? raw.opencodeModel.trim() : undefined,
     unfollowAfter: typeof raw.unfollowAfter === 'number' && raw.unfollowAfter >= 0 ? Math.floor(raw.unfollowAfter) : DEFAULT_CONFIG.unfollowAfter,
     cleanupHours: hours(raw.cleanupHours) ?? DEFAULT_CONFIG.cleanupHours,
     personalWorkspaces: raw.personalWorkspaces !== false,

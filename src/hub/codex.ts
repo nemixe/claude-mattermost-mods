@@ -114,14 +114,15 @@ export function readsAgentsMd(workspaceDir: string, cwd: string): boolean {
 }
 
 /**
- * The text a Codex or Antigravity session starts with: its role prompt, the bridge's rules,
- * and the workspace's CLAUDE.md unless it reads that itself (readsAgentsMd), which keeps it
- * current when it is edited.
+ * The text a Codex, Antigravity or OpenCode session starts with: its role prompt, the
+ * bridge's rules, and the workspace's CLAUDE.md unless it reads that itself (readsClaudeMd,
+ * else readsAgentsMd with cwd), which keeps it current when it is edited.
  */
-export function codexInstructions(o: { prompt: string; role: Role; reports: Reports; direct?: boolean; solo?: boolean; workspaceDir: string; cwd?: string }): string {
+export function codexInstructions(o: { prompt: string; role: Role; reports: Reports; direct?: boolean; solo?: boolean; workspaceDir: string; cwd?: string; readsClaudeMd?: boolean }): string {
   let claudeMd = ''
+  const readsItself = o.readsClaudeMd ?? (!!o.cwd && readsAgentsMd(o.workspaceDir, o.cwd))
   try {
-    if (!o.cwd || !readsAgentsMd(o.workspaceDir, o.cwd)) claudeMd = readFileSync(join(o.workspaceDir, 'CLAUDE.md'), 'utf8').trim()
+    if (!readsItself) claudeMd = readFileSync(join(o.workspaceDir, 'CLAUDE.md'), 'utf8').trim()
   } catch {}
   return [
     o.prompt.trim(),

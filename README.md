@@ -13,10 +13,11 @@ the official Telegram channel plugin does, but with many sessions:
   [Solo threads](#solo-threads-no-router)). `mmhub usage` compares what each costs.
 - **Workspaces.** Each workspace is a folder with its own `CLAUDE.md`, a `knowledge/`
   folder and several repos. Bind any number of channels to a workspace.
-- **Claude Code, Codex or Antigravity.** `mmhub ws agent <ws> codex` makes all of a
-  workspace's sessions run OpenAI's Codex (see [Codex](#codex-instead-of-claude-code)),
+- **Claude Code, Codex, Antigravity or OpenCode.** `mmhub ws agent <ws> codex` makes all
+  of a workspace's sessions run OpenAI's Codex (see [Codex](#codex-instead-of-claude-code)),
   `mmhub ws agent <ws> antigravity` Google's Antigravity CLI (see
-  [Antigravity](#antigravity-instead-of-claude-code)).
+  [Antigravity](#antigravity-instead-of-claude-code)), `mmhub ws agent <ws> opencode`
+  OpenCode (see [OpenCode](#opencode-instead-of-claude-code)).
 - **A worker pool per workspace.** Routers pick the worker whose title/summary fits
   (across threads and channels) or create a new one (Opus by default). Each works in its
   own git worktree (`mm/<worker>` branch) and reports to the router, which passes on what
@@ -902,6 +903,75 @@ mmhub ws agent <workspace> antigravity --model gemini-4-neon    # its model (`ag
 - **Not yet.** As for Codex: background work isn't tracked, and `mmhub usage` doesn't
   count Antigravity sessions.
 
+## OpenCode instead of Claude Code
+
+A workspace's sessions can also run [OpenCode](https://opencode.ai) (`opencode`): all of
+them, routers, workers, [solo thread sessions](#solo-threads-no-router) and meeting
+sessions, on one model.
+
+```bash
+mmhub ws agent <workspace> opencode                              # claude | codex | antigravity | opencode | inherit
+mmhub ws agent <workspace> opencode --model opencode-go/kimi-k3  # its model (`opencode models`); --model inherit: OpenCode's default
+```
+
+- **One agent per workspace**, as for Codex: `"agent": "opencode"` in `config.json` sets
+  it for every workspace without its own, and `opencodeModel` is the model every OpenCode
+  session uses, as `provider/model` (`opencode models` lists them). A bare model name works
+  when only one provider has it. Changing the agent moves sessions over the same way, each
+  starting a new conversation.
+- **Setup.** `opencode` must be installed and signed in to its providers on the hub's
+  machine (`opencode auth login`). It was built and tested against OpenCode 2.0.27.
+  OpenCode sessions run on those sign-ins, not on the workspace's
+  [providers](#providers-and-fallback). The hub finds `opencode` on its `PATH`, or uses
+  `opencodeBin` in `config.json`.
+- **How it runs.** An OpenCode session's tmux pane runs the hub's OpenCode driver
+  (`src/opencode/driver.ts`), which runs `opencode acp`, OpenCode's
+  [Agent Client Protocol](https://agentclientprotocol.com) server (it starts a private
+  `opencode serve` of its own, not OpenCode's background service), and is the session's
+  connection to the hub:
+  - A message starts a turn (`session/prompt`). OpenCode takes no other prompt while one
+    runs, so one that arrives during a turn goes in when it ends (several become one), and
+    the turn goes on with it: to the hub that is one turn, as if the message had steered it.
+  - The end of a turn is reported like Claude Code's Stop hook (so a session that wrote its
+    answer without calling `reply` is sent back once), a failed one like an API error (what
+    came in during it is sent again with the retry).
+  - Each turn runs at the effort the hub set, as the model's effort option: the same level,
+    else the highest one the model has below it, else its `default`.
+
+  `tmux attach` shows what it does. Typing a line sends it to the session, Ctrl-C stops
+  the running turn and `/exit` ends the session.
+- **What it gets.**
+  - Its role's prompt, as the `mmhub` MCP server's instructions, which OpenCode adds to its
+    own system prompt (over ACP it takes no other). OpenCode reads every `AGENTS.md` from
+    its folder up to your home folder, so in a workspace inside your home folder every
+    session, workers included, reads the workspace's `CLAUDE.md` itself, through its
+    `AGENTS.md`. Elsewhere a worker gets it with its instructions, as on Codex.
+  - The hub's tools (the `mmhub` MCP server; OpenCode calls MCP tools from code, with its
+    `execute` tool) and the workspace's `.mcp.json` servers (stdio and http: OpenCode takes
+    no SSE servers).
+  - Its folders besides its own: a worker's `knowledge/`, `inbox/` and repos' `.git`, a
+    router's or direct session's repos.
+  - Your own OpenCode config (`~/.config/opencode/`, its providers, plugins and MCP
+    servers) and its global `AGENTS.md` load too.
+- **Permissions.** Each session gets OpenCode permission rules of its own
+  (`OPENCODE_CONFIG_CONTENT`): it asks before every shell command, and has no `question`
+  tool (nobody reads its terminal). The hub's own tools are always allowed. A command first
+  goes through the [other-agents check](#using-it); one it denies is refused. Then:
+  - a router: runs no commands and makes no edits, and whatever else it asks is denied (it
+    reads and posts);
+  - `bypassPermissions`: everything is allowed (the other-agents check still runs);
+  - `dontAsk`: everything is denied;
+  - anything else: it asks in the thread (🔐). `acceptEdits` (and `auto`) edit in the
+    session's folders without asking, `default` asks before edits too, `plan` runs
+    OpenCode's plan agent.
+
+  OpenCode also asks before it reads or edits outside the session's folders; that goes the
+  same way.
+- **Resume.** The first launch records OpenCode's session id. A restart, wake or crash
+  resumes it (`session/resume`). A session OpenCode can no longer find starts anew.
+- **Not yet.** As for Codex: background work isn't tracked, and `mmhub usage` doesn't
+  count OpenCode sessions.
+
 ## Workspace template
 
 `<workspacesDir>/workspace-template/` (by default `~/claude-workspaces/workspace-template/`)
@@ -914,8 +984,8 @@ notes, `.claude/settings.json` permission rules, `.mcp.json` servers or any othe
   `idleMinutes`, `cleanupHours`, `baseRef`); `name`, `description` and `repos` there are ignored.
 - Not copied: `_TEMPLATE.md` (its own notes), `workspace.json`, `repos/`, `.worktrees/`, `inbox/`, `.git`.
 - Each workspace, and the template, has an `AGENTS.md` that links to its own `CLAUDE.md`:
-  the name [Codex](#codex-instead-of-claude-code) and [Antigravity](#antigravity-instead-of-claude-code)
-  read, so they follow the same instructions. An `AGENTS.md` of a workspace's own is kept.
+  the name [Codex](#codex-instead-of-claude-code), [Antigravity](#antigravity-instead-of-claude-code)
+  and [OpenCode](#opencode-instead-of-claude-code) read, so they follow the same instructions. An `AGENTS.md` of a workspace's own is kept.
 - Existing workspaces are never changed, and once the template exists the hub never
   re-adds files you deleted from it. `workspace-template` is a reserved name.
 - `mmhub ws template` prints its path.
@@ -929,7 +999,7 @@ mmhub session <stop|wake|pin|unpin> <key> [--json]     # {"ok":bool,"message":st
 mmhub session restart <key|all|workers|routers> [--now] # after the current turn, or right away
 mmhub ws list | create <name> [desc] | bind <ws> <channel-id> | unbind <channel-id> | show <name> | template
 mmhub ws mode <ws> [router|solo|inherit]                # who answers new threads: a router + workers, or one solo session
-mmhub ws agent <ws> [claude|codex|antigravity|inherit] [--model M]  # what its sessions run: Claude Code, Codex or Antigravity
+mmhub ws agent <ws> [claude|codex|antigravity|opencode|inherit] [--model M]  # what its sessions run: Claude Code, Codex, Antigravity or OpenCode
 mmhub usage [<ws>] [--since 7d] [--until …] [--json]    # tokens and API-price cost, router threads against solo threads
 mmhub repo add <ws> <path|git-url> [--name n] | rm <ws> <name>
 mmhub lookup user <username> | lookup channel <team> <channel>
@@ -965,7 +1035,7 @@ the person their own, `personal-<user id>`; false: the "which workspace?" questi
 thread named them: `hermes`, `hermes-agent`, `codex`, `gemini`, `opencode`, `aider`,
 `openclaw`, `cursor-agent`, `qwen`, `agy`; `[]` allows them all), `cleanupHours` (24: a worker with no work this long cleans up after
 itself, see [Lifecycle](#lifecycle); 0 = never), `busyWatchdogMinutes` (30), `routerAutocompact`, `claudeBin`, `bunBin`,
-`gitBin`, `path`, `tmuxSocket` (`mmhub`), `agent` (`claude`; or `codex` or `antigravity`, for every session, see [Codex](#codex-instead-of-claude-code) and [Antigravity](#antigravity-instead-of-claude-code)), `codexModel` (unset: Codex's default), `codexBin`, `antigravityModel` (unset: agy's default), `antigravityBin`, `providers` (`["default"]`),
+`gitBin`, `path`, `tmuxSocket` (`mmhub`), `agent` (`claude`; or `codex`, `antigravity` or `opencode`, for every session, see [Codex](#codex-instead-of-claude-code), [Antigravity](#antigravity-instead-of-claude-code) and [OpenCode](#opencode-instead-of-claude-code)), `codexModel` (unset: Codex's default), `codexBin`, `antigravityModel` (unset: agy's default), `antigravityBin`, `opencodeModel` (unset: OpenCode's default), `opencodeBin`, `providers` (`["default"]`),
 `providerCooldownMinutes` (`{auth:60, quota:60, rate_limit:10, errors:15, channels:360}`),
 `trigger` (`mention`; or `mention-only`, `laya`, `openrouter`, see [above](#answering-without-a-mention-laya)),
 `threadMode` (`router`; or `solo`: no router, see [Solo threads](#solo-threads-no-router)),
@@ -976,7 +1046,7 @@ the bot), `openrouter` ([above](#a-hosted-judge-openrouter)), `laya`
 `decideApi` (unset: off; `{port: 8789, judge?}`, see [the decide endpoint](#the-same-judge-for-other-conversations-the-decide-endpoint)),
 `meetings` (`{idleEndMinutes: 15, startWaitMinutes: 60, maxHours: 8, contextLines: 12, capture: "off"}`, plus `egoBrowserBin`, `captionSelectors`, `captureDebug`; see [Live meetings](#live-meetings-google-meet)).
 A workspace's `workspace.json` can override models, permission mode, idle minutes,
-`providers`, `trigger`, `threadMode`, `agent`, `codexModel` and `antigravityModel`, and sets which workspaces may ask it (`acceptFrom`,
+`providers`, `trigger`, `threadMode`, `agent`, `codexModel`, `antigravityModel` and `opencodeModel`, and sets which workspaces may ask it (`acceptFrom`,
 [above](#other-workspaces-and-dms)).
 
 ## Providers and fallback
@@ -1231,5 +1301,6 @@ bun test            # hub tests in test/ (inbound table, lifecycle, providers, h
 bun run typecheck
 claude plugin test . # the mods' tests: the panel's (hooks/*.test.tsx) and the effort mod's for workers and solo sessions (session-mod/); tsc -p hooks type-checks the panel
 bun scripts/e2e.ts  # real hub + real claude sessions against an in-memory Mattermost
+bun scripts/e2e-opencode.ts  # the same on OpenCode (opencode signed in; E2E_OPENCODE_MODEL=provider/model, else its default)
 claude plugin validate . && claude plugin validate session-mod
 ```

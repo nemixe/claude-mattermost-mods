@@ -22,10 +22,11 @@
  *   mmhub ws mode <ws> [router|solo|inherit]
  *                                   who answers the workspace's new threads: a router that hands work to workers
  *                                   (router), or one session per thread that does the work itself (solo, no router)
- *   mmhub ws agent <ws> [claude|codex|antigravity|inherit] [--model <model>|--model inherit]
+ *   mmhub ws agent <ws> [claude|codex|antigravity|opencode|inherit] [--model <model>|--model inherit]
  *                                   the CLI every session of the workspace runs: Claude Code (claude), OpenAI's
- *                                   Codex (codex, on the machine's own `codex login`) or Google's Antigravity CLI
- *                                   (antigravity, agy, on its own `agy login`); --model is Codex's or Antigravity's
+ *                                   Codex (codex, on the machine's own `codex login`), Google's Antigravity CLI
+ *                                   (antigravity, agy, on its own `agy login`) or OpenCode (opencode, on its own
+ *                                   `opencode auth login`); --model is Codex's, Antigravity's or OpenCode's
  *   mmhub ws trigger <ws> [mention|mention-only|laya|openrouter|inherit]
  *                                   which replies in the bot's threads reach it: all (mention), only those that
  *                                   @mention it (mention-only), or in threads it follows, those a judge (Laya, or a
@@ -546,7 +547,7 @@ async function ws(): Promise<never> {
     }
     case 'agent': {
       const w = a1 ? loadWorkspace(cfg, a1) : undefined
-      const usage = 'usage: mmhub ws agent <workspace> [claude|codex|antigravity|inherit] [--model <codex or antigravity model>|--model inherit]'
+      const usage = 'usage: mmhub ws agent <workspace> [claude|codex|antigravity|opencode|inherit] [--model <codex, antigravity or opencode model>|--model inherit]'
       const own = (x: { agent?: string; workerAgent?: string }) => x.agent ?? x.workerAgent
       if (!w) out(false, a1 ? `no workspace ${a1}` : usage)
       const args = [...rest]
@@ -558,13 +559,14 @@ async function ws(): Promise<never> {
       if (want !== undefined && want !== 'inherit' && !isAgent(want)) out(false, usage)
       const before = effective(cfg, w).agent
       const agent = (want === undefined ? own(w) : want === 'inherit' ? undefined : want) as SessionAgent | undefined
-      // --model is the model of the CLI the workspace runs after this: Codex's or Antigravity's.
+      // --model is the model of the CLI the workspace runs after this: Codex's, Antigravity's or OpenCode's.
       const modelOf = agent ?? cfg.agent
-      if (model !== undefined && modelOf === 'claude') out(false, `--model is a Codex or Antigravity model; Claude Code's are routerModel and workerModel (mmhub ws show ${w.name})`)
+      if (model !== undefined && modelOf === 'claude') out(false, `--model is a Codex, Antigravity or OpenCode model; Claude Code's are routerModel and workerModel (mmhub ws show ${w.name})`)
       const after = effective(cfg, setWorkspaceAgent(cfg, w.name, agent, model === 'inherit' ? null : model, modelOf))
       const which = (bin: string) => Bun.which(bin, { PATH: cfg.path ?? process.env.PATH })
       const note = after.agent === 'codex' && !(cfg.codexBin ?? which('codex')) ? '. Warning: no codex CLI on the hub\'s PATH (install it, or set codexBin in config.json)'
-        : after.agent === 'antigravity' && !(cfg.antigravityBin ?? which('agy')) ? '. Warning: no agy CLI on the hub\'s PATH (install Antigravity\'s CLI, or set antigravityBin in config.json)' : ''
+        : after.agent === 'antigravity' && !(cfg.antigravityBin ?? which('agy')) ? '. Warning: no agy CLI on the hub\'s PATH (install Antigravity\'s CLI, or set antigravityBin in config.json)'
+        : after.agent === 'opencode' && !(cfg.opencodeBin ?? which('opencode')) ? '. Warning: no opencode CLI on the hub\'s PATH (install OpenCode, or set opencodeBin in config.json)' : ''
       const live = (await hubRunning()) ? await controlOp('reload').then(r => r.ok, () => false) : false
       const moved = after.agent === before ? '' : live ? ' Sessions that run the other move over, each after its current turn, starting a new conversation.' : ' Sessions that run the other move over when they next start, starting a new conversation.'
       out(true, `workspace ${w.name}: its sessions (routers, workers, solo and meeting sessions) run ${agentText(after)}.${moved}${note}`)
@@ -611,9 +613,10 @@ async function ws(): Promise<never> {
 }
 
 /** What a workspace's sessions run, in a few words. */
-function agentText(e: { agent: string; codexModel?: string; antigravityModel?: string }): string {
+function agentText(e: { agent: string; codexModel?: string; antigravityModel?: string; opencodeModel?: string }): string {
   if (e.agent === 'codex') return `Codex (${e.codexModel ?? "Codex's default model"})`
   if (e.agent === 'antigravity') return `Antigravity (${e.antigravityModel ?? "agy's default model"})`
+  if (e.agent === 'opencode') return `OpenCode (${e.opencodeModel ?? "OpenCode's default model"})`
   return 'Claude Code'
 }
 
